@@ -60,7 +60,7 @@ const MAX_SIZE = 2 * 1024 * 1024 * 1024
 // Tope total del torrent: protege el disco del host (50 GB).
 const MAX_TOTAL = 10 * 1024 * 1024 * 1024
 // Máximo de archivos que se envían de un mismo torrent.
-const MAX_FILES = 10
+const MAX_FILES = 20
 // Tiempo máximo de descarga completa. --bt-stop-timeout=120 ya corta
 // antes un torrent sin semillas (2 min a velocidad 0).
 const DOWNLOAD_TIMEOUT_MS = 15 * 60 * 1000
@@ -289,6 +289,14 @@ export default {
       return info
     }
 
+    const doneText = () => {
+      let info = '*「✦」 𝗧𝗢𝗥𝗥𝗘𝗡𝗧*\n'
+      info += `> ❀ ɴᴏᴍʙʀᴇ » *${displayName}*\n`
+      info += `> ✰ ᴘʀᴏɢʀᴇsᴏ » *Completado*`
+      if (totalBytes > 0) info += ` │ ❒ *${formatBytes(totalBytes)}*`
+      return info
+    }
+
     try {
       const aria2c = await ensureAria2c()
 
@@ -325,10 +333,14 @@ export default {
         info += `> ❀ ɴᴏᴍʙʀᴇ » *${displayName}*\n`
         info += `> ❒ ᴘᴇsᴏ » *${formatBytes(total)}*\n`
         info += `> ⊞ ᴀʀᴄʜɪᴠᴏs » *${listed.length}*`
-        await sock.sendMessage(msg.chat, { text: info }, { quoted: msg })
+        // La ficha ES el mensaje de estado: el progreso la edita,
+        // no se manda un segundo mensaje.
+        statusMsg = await sock.sendMessage(msg.chat, { text: info }, { quoted: msg })
       }
 
-      statusMsg = await sock.sendMessage(msg.chat, { text: progressText(0, 0, totalBytes, 0, null) }, { quoted: msg })
+      if (!statusMsg) {
+        statusMsg = await sock.sendMessage(msg.chat, { text: progressText(0, 0, totalBytes, 0, null) }, { quoted: msg })
+      }
 
       // Descarga con aria2c. Sin semilla al terminar, corta a los 2 min
       // sin velocidad y con progreso cada 5 segundos.
@@ -403,21 +415,24 @@ export default {
 
       if (exitCode !== 0) throw new Error('La descarga no terminó bien.')
 
-      // Envía cada archivo como documento (máx. 10, máx. 2 GB cada uno).
+      // El mismo mensaje de estado pasa a "Completado".
+      if (statusEditOk && statusMsg?.key) {
+        sock.sendMessage(msg.chat, { text: doneText(), edit: statusMsg.key })
+          .catch(() => { statusEditOk = false })
+      }
+
+      // Envía cada archivo como documento (máx. 20, máx. 2 GB cada uno).
       const files = await walkFiles(tmpDir)
       const sendable = files.filter(f => (f.size || 0) <= MAX_SIZE).slice(0, MAX_FILES)
       const skipped = files.length - sendable.length
       let sent = 0
       for (const file of sendable) {
         const name = path.basename(file.rel) || displayName
-        const caption = `*「✦」 𝗧𝗢𝗥𝗥𝗘𝗡𝗧*\n> ❀ ɴᴏᴍʙʀᴇ » *${name}*\n> ❒ ᴘᴇsᴏ » *${formatBytes(file.size)}*`
         try {
           await sock.sendMessage(msg.chat, {
             document: { url: file.filePath },
             mimetype: mimeFor(path.extname(name)),
             fileName: name,
-            caption,
-            mentions: [msg.sender],
           }, { quoted: msg })
           sent++
         } catch (error) {
@@ -428,7 +443,7 @@ export default {
         throw new Error('Se descargó, pero no pude enviar ningún archivo por WhatsApp.')
       }
       if (skipped > 0) {
-        await msg.reply(`*「✦」 𝗧𝗢𝗥𝗥𝗘𝗡𝗧*\n> ✖ ᴇʀʀᴏʀ » *${skipped} archivo(s) no se enviaron: pesan más de 2 GB o pasan del límite de 10 por torrent.*`)
+        await msg.reply(`*「✦」 𝗧𝗢𝗥𝗥𝗘𝗡𝗧*\n> ✖ ᴇʀʀᴏʀ » *${skipped} archivo(s) no se enviaron: pesan más de 2 GB o pasan del límite de 20 por torrent.*`)
       }
       await msg.react?.('✅').catch(() => {})
     } catch (error) {

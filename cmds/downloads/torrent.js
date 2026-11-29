@@ -354,6 +354,7 @@ export default {
         '--auto-file-renaming=false',
         source,
       ]
+      await msg.react?.('📥').catch(() => {})
       const exitCode = await new Promise((resolve, reject) => {
         let settled = false
         let tail = ''
@@ -426,9 +427,11 @@ export default {
       const sendable = files.filter(f => (f.size || 0) <= MAX_SIZE).slice(0, MAX_FILES)
       const skipped = files.length - sendable.length
       let sent = 0
+      let reactedUp = false
       for (const file of sendable) {
         const name = path.basename(file.rel) || displayName
         try {
+          if (!reactedUp) { reactedUp = true; await msg.react?.('📤').catch(() => {}) }
           await sock.sendMessage(msg.chat, {
             document: { url: file.filePath },
             mimetype: mimeFor(path.extname(name)),

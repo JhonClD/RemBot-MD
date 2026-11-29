@@ -15,10 +15,10 @@
 // un millón de secuencias EF BF BD y el docx quedó ilegible). Cada
 // archivo se baja con gdriveDownload (el mismo código probado de los
 // archivos individuales, que usa arrayBuffer y no toca el texto).
-// Los archivos de la carpeta llegan sin caption. Límites: 20 archivos
+// Los archivos llegan sin caption (individuales y carpetas). Límites: 20 archivos
 // por carpeta, 2 GB por archivo; las subcarpetas y los documentos de
 // Google (Docs/Sheets/Slides) no se descargan y se cuentan al final.
-// Reacciones como torrent (⏳/✅/❌) y mensaje de estado: la carpeta
+// Reacciones como torrent (⏳/📥/📤/✅/❌) y mensaje de estado: la carpeta
 // manda un primer mensaje con cuántos archivos hay y el peso total, y
 // se edita con el progreso (archivos enviados y peso) hasta quedar en
 // "Completado"; si nada se pudo enviar, ese mismo mensaje pasa a ser
@@ -343,6 +343,8 @@ async function sendFolder({ msg, sock, url }) {
   let failed = 0
   let docsFailed = 0
   let failCause = null // Causa clara del primer fallo (cuota, no público...).
+  let reactedDl = false // 📥 solo al empezar la primera descarga.
+  let reactedUp = false // 📤 solo al enviar el primer documento.
   const skipReasons = () => {
     const reasons = []
     if (skippedFolders > 0) reasons.push(`${skippedFolders} subcarpeta(s) no descargadas`)
@@ -392,7 +394,9 @@ async function sendFolder({ msg, sock, url }) {
     try {
       // La descarga usa el mismo código probado de los archivos
       // individuales (no el getFile de better-gdrive, que corrompe).
+      if (!reactedDl) { reactedDl = true; await msg.react?.('📥').catch(() => {}) }
       const { buffer, fileName, mimetype } = await gdriveDownload(`https://drive.google.com/file/d/${file.id}/view`)
+      if (!reactedUp) { reactedUp = true; await msg.react?.('📤').catch(() => {}) }
       await sock.sendMessage(msg.chat, {
         document: buffer,
         mimetype,
@@ -443,9 +447,10 @@ export default {
         else await msg.react?.('❌').catch(() => {})
         return
       }
-      const { buffer, fileName, fileSize, mimetype } = await gdriveDownload(url)
-      const caption = `*「✦」 𝗚𝗢𝗢𝗚𝗟𝗘 𝗗𝗥𝗜𝗩𝗘*\n> ❀ ɴᴏᴍʙʀᴇ » *${fileName}*\n> ❒ ᴛᴀᴍᴀñᴏ » *${formatBytes(fileSize)}*\n> ✰ ᴛɪᴘᴏ » *${mimetype}*\n> 🜸 ʟɪɴᴋ » _${url}_`
-      await sock.sendMessage(msg.chat, { document: buffer, mimetype, fileName, caption }, { quoted: msg })
+      await msg.react?.('📥').catch(() => {})
+      const { buffer, fileName, mimetype } = await gdriveDownload(url)
+      await msg.react?.('📤').catch(() => {})
+      await sock.sendMessage(msg.chat, { document: buffer, mimetype, fileName }, { quoted: msg })
       await msg.react?.('✅').catch(() => {})
     } catch (error) {
       console.error('[gdrive] error:', error?.stack || error)

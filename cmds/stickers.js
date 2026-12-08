@@ -513,7 +513,7 @@ async function handleStickerCreate({ msg, sock, command, usedPrefix, text }) {
   }
 
   if (!target || !targetInfo) {
-    return msg.reply(`✖ *Error:* Adjunta o cita una imagen, video, GIF o audio con *${p}${command}*.`);
+    return msg.reply(`> ✖ *Error:* Adjunta o cita una imagen, video, GIF o audio con *${p}${command}*.`);
   }
 
   // 3) Iniciar paso 1 sobre un audio

@@ -9,6 +9,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = path.resolve(__dirname, '..')
 const IMAGE_PATH = path.join(REPO_ROOT, 'assets', 'rem-host.png')
 const BAR_LENGTH = 10
+const CPU_SAMPLE_MS = 500
 
 function formatUptime(seconds) {
   const total = Math.floor(seconds)
@@ -31,17 +32,40 @@ function percent(value, total) {
   return total > 0 ? Math.max(0, Math.min(100, Math.round(value / total * 100))) : 0
 }
 
-function readCpuTimes() {
-  return os.cpus().map(({ times }) => ({ idle: times.idle, total: Object.values(times).reduce((sum, value) => sum + value, 0) }))
+// Uso de CPU del contenedor (bot + yt-dlp + ffmpeg + aria2c) desde cgroup v2.
+// os.cpus() mide el host entero y en 120 ms casi siempre daba 0%.
+async function readCgroupCpu() {
+  try {
+    const stat = await fs.readFile('/sys/fs/cgroup/cpu.stat', 'utf8')
+    const match = stat.match(/^usage_usec\s+(\d+)/m)
+    if (!match) return null
+    let cores = os.cpus().length
+    try {
+      const max = (await fs.readFile('/sys/fs/cgroup/cpu.max', 'utf8')).trim().split(/\s+/)
+      const quota = Number(max[0])
+      const period = Number(max[1])
+      if (Number.isFinite(quota) && Number.isFinite(period) && period > 0) cores = quota / period
+    } catch {}
+    return { usageUsec: Number(match[1]), cores: Math.max(1, cores) }
+  } catch { return null }
 }
 
 async function cpuPercent() {
-  const before = readCpuTimes()
-  await new Promise(resolve => setTimeout(resolve, 120))
-  const after = readCpuTimes()
-  const total = after.reduce((sum, cpu, i) => sum + Math.max(0, cpu.total - before[i].total), 0)
-  const idle = after.reduce((sum, cpu, i) => sum + Math.max(0, cpu.idle - before[i].idle), 0)
-  return total ? Math.round((total - idle) / total * 100) : 0
+  const before = await readCgroupCpu()
+  const beforeProc = process.cpuUsage()
+  const start = performance.now()
+  await new Promise(resolve => setTimeout(resolve, CPU_SAMPLE_MS))
+  const elapsedMs = Math.max(1, performance.now() - start)
+  if (before) {
+    const after = await readCgroupCpu()
+    if (after) {
+      const usedMs = Math.max(0, after.usageUsec - before.usageUsec) / 1000
+      return Math.max(0, Math.min(100, Math.round(usedMs / elapsedMs * 100 / after.cores)))
+    }
+  }
+  const afterProc = process.cpuUsage()
+  const usedMs = ((afterProc.user - beforeProc.user) + (afterProc.system - beforeProc.system)) / 1000
+  return Math.max(0, Math.min(100, Math.round(usedMs / elapsedMs * 100)))
 }
 
 async function memoryStats() {

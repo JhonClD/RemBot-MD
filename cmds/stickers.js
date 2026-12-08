@@ -329,14 +329,14 @@ async function handleStickerCreate({ msg, sock, command, usedPrefix, text }) {
 
   if (isCancel) {
     if (pendingPairings.delete(pairKey)) {
-      return msg.reply('✅ Emparejamiento de sticker con audio cancelado.');
+      return msg.reply('> ✅ Emparejamiento de sticker con audio cancelado.');
     }
-    return msg.reply('ℹ️ No tienes ningún sticker o audio pendiente por emparejar.');
+    return msg.reply('> ℹ️ No tienes ningún sticker o audio pendiente por emparejar.');
   }
 
   if (showList) {
     return msg.reply(
-      `*「✦」 𝗦𝗧𝗜𝗖𝗞𝗘𝗥𝗦*\n` +
+      `> *「✦」 𝗦𝗧𝗜𝗖𝗞𝗘𝗥𝗦*\n` +
         `> ✧ Responde a una imagen, video (hasta 60 s), sticker o audio con *${p}${command}*.\n` +
         `> ① ▶ Video » sticker HD animado fluido con su audio (*-mute* para silenciar).\n` +
         `> ② ♪ Audio » guarda el sonido 2 min para tu siguiente *${p}s*.\n` +
@@ -400,7 +400,7 @@ async function handleStickerCreate({ msg, sock, command, usedPrefix, text }) {
       });
     } catch (err) {
       if (err?.code === 'NO_AUDIO_STREAM') {
-        return msg.reply('⚠️ El mensaje citado no contiene pista de audio.');
+        return msg.reply('> ⚠️ El mensaje citado no contiene pista de audio.');
       }
       throw err;
     }
@@ -505,7 +505,7 @@ async function handleStickerCreate({ msg, sock, command, usedPrefix, text }) {
       } catch (err) {
         if (err?.code === 'NO_AUDIO_STREAM') {
           return msg.reply(
-            '⚠️ El video citado no tiene audio. Responde a un audio o video con sonido.',
+            '> ⚠️ El video citado no tiene audio. Responde a un audio o video con sonido.',
           );
         }
         throw err;
@@ -521,7 +521,7 @@ async function handleStickerCreate({ msg, sock, command, usedPrefix, text }) {
   if (targetInfo.kind === 'audio') {
     if (mute) {
       return msg.reply(
-        `Envía o responde a una imagen o video con *${p}s* para crear un sticker sin sonido.`,
+        `> Envía o responde a una imagen o video con *${p}s* para crear un sticker sin sonido.`,
       );
     }
     const audioBuf = await getBuf(target, targetInfo);
@@ -530,7 +530,7 @@ async function handleStickerCreate({ msg, sock, command, usedPrefix, text }) {
     });
     setPending(pairKey, { step: 'audio', audioPrepared });
     return msg.reply(
-      `🎵 Audio guardado (${audioPrepared.seconds} s). Tienes 2 minutos para enviar o responder con *${p}s* a una imagen, video o sticker (usa *${p}s cancelar* para anular).`,
+      `> 🎵 Audio guardado (${audioPrepared.seconds} s). Tienes 2 minutos para enviar o responder con *${p}s* a una imagen, video o sticker (usa *${p}s cancelar* para anular).`,
     );
   }
 
@@ -559,7 +559,7 @@ async function handleStickerCreate({ msg, sock, command, usedPrefix, text }) {
         if (err?.code !== 'NO_AUDIO_STREAM') throw err;
         setPending(pairKey, { step: 'sticker', webpBuffer, isAnimated });
         return msg.reply(
-          `🖼️ El video no tiene sonido; guardé el sticker. Responde en menos de 2 minutos con *${p}saudio* o *${p}s* a un audio (usa *${p}saudio cancelar* para anular).`,
+          `> 🖼️ El video no tiene sonido; guardé el sticker. Responde en menos de 2 minutos con *${p}saudio* o *${p}s* a un audio (usa *${p}saudio cancelar* para anular).`,
         );
       }
     }
@@ -576,7 +576,7 @@ async function handleStickerCreate({ msg, sock, command, usedPrefix, text }) {
     });
     setPending(pairKey, { step: 'sticker', webpBuffer, isAnimated });
     return msg.reply(
-      `🖼️ Sticker guardado. Tienes 2 minutos para responder con *${p}saudio* o *${p}s* a un audio o video con sonido (usa *${p}saudio cancelar* para anular).`,
+      `> 🖼️ Sticker guardado. Tienes 2 minutos para responder con *${p}saudio* o *${p}s* a un audio o video con sonido (usa *${p}saudio cancelar* para anular).`,
     );
   }
 
@@ -672,7 +672,7 @@ async function handleWm({ msg, sock, command, usedPrefix, text }) {
 
   if (!target || !targetInfo) {
     return msg.reply(
-      `Responde a un sticker con *${p}${command} Nombre | Autor* para cambiar sus metadatos sin perder calidad.`,
+      `> Responde a un sticker con *${p}${command} Nombre | Autor* para cambiar sus metadatos sin perder calidad.`,
     );
   }
 
@@ -752,10 +752,10 @@ async function handleToVidOrImg({ msg, sock, command, usedPrefix, text }) {
 
   if (!target || !targetInfo) {
     return msg.reply(
-      `Responde a un sticker (estático, animado o con sonido), GIF o multimedia con *${p}${command}*.\n` +
-        `• Sticker estático → saca la foto en alta calidad.\n` +
-        `• Sticker con audio o animado → saca el video completo con o sin audio.\n` +
-        `• Añade *-gif* para recibirlo como GIF en bucle, *-img* para solo foto o *-doc* como archivo.`,
+      `> Responde a un sticker (estático, animado o con sonido), GIF o multimedia con *${p}${command}*.\n` +
+        `> • Sticker estático → saca la foto en alta calidad.\n` +
+        `> • Sticker con audio o animado → saca el video completo con o sin audio.\n` +
+        `> • Añade *-gif* para recibirlo como GIF en bucle, *-img* para solo foto o *-doc* como archivo.`,
     );
   }
 
@@ -847,7 +847,7 @@ async function handleToVidOrImg({ msg, sock, command, usedPrefix, text }) {
     );
   }
 
-  return msg.reply(`No se pudo extraer contenido multimedia compatible con *${p}${command}*.`);
+  return msg.reply(`> No se pudo extraer contenido multimedia compatible con *${p}${command}*.`);
 }
 
 async function handleToAud({ msg, sock, command, usedPrefix }) {
@@ -855,7 +855,7 @@ async function handleToAud({ msg, sock, command, usedPrefix }) {
   const quotedInfo = classifyMedia(msg.quoted);
   if (!msg.quoted || !quotedInfo) {
     return msg.reply(
-      `Responde a un sticker con sonido, video o nota de voz con *${p}${command}* para extraer el MP3.`,
+      `> Responde a un sticker con sonido, video o nota de voz con *${p}${command}* para extraer el MP3.`,
     );
   }
 
@@ -863,7 +863,7 @@ async function handleToAud({ msg, sock, command, usedPrefix }) {
     const stickerAudio = await downloadStickerAudio(msg.quoted);
     if (!stickerAudio) {
       return msg.reply(
-        '⚠️ Ese sticker no contiene audio (o el mensaje original ya no está en memoria; reenvía el sticker e inténtalo de nuevo).',
+        '> ⚠️ Ese sticker no contiene audio (o el mensaje original ya no está en memoria; reenvía el sticker e inténtalo de nuevo).',
       );
     }
     const mp3 = await extractAudioToMp3(stickerAudio);
@@ -892,13 +892,13 @@ async function handleToAud({ msg, sock, command, usedPrefix }) {
       );
     } catch (err) {
       if (err?.code === 'NO_AUDIO_STREAM') {
-        return msg.reply('⚠️ El video citado no contiene pista de audio.');
+        return msg.reply('> ⚠️ El video citado no contiene pista de audio.');
       }
       throw err;
     }
   }
 
-  return msg.reply(`Responde a un sticker con sonido, video o audio con *${p}${command}*.`);
+  return msg.reply(`> Responde a un sticker con sonido, video o audio con *${p}${command}*.`);
 }
 
 async function runStickers(ctx) {
@@ -910,7 +910,7 @@ async function runStickers(ctx) {
     if (TOAUD_CMDS.has(command)) return await handleToAud(ctx);
   } catch (err) {
     if (err?.code === 'FILE_TOO_LARGE') {
-      return msg.reply('⚠️ El archivo supera el límite máximo permitido de 60 MB.');
+      return msg.reply('> ⚠️ El archivo supera el límite máximo permitido de 60 MB.');
     }
     throw err;
   }

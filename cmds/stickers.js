@@ -338,10 +338,10 @@ async function handleStickerCreate({ msg, sock, command, usedPrefix, text }) {
     return msg.reply(
       `*「✦」 𝗦𝗧𝗜𝗖𝗞𝗘𝗥𝗦*\n` +
         `> ✧ Responde a una imagen, video (hasta 60 s), sticker o audio con *${p}${command}*.\n` +
-        `> ▶ *${p}s* sobre video » sticker HD animado fluido con su audio hasta 60 s (*-mute* para silenciar).\n` +
-        `> ✄ *${p}scrop* / ◯ *${p}scircle* » recorte cuadrado o circular (o flags *-crop*, *-circle*).\n` +
-        `> ♫ Imagen/video con *${p}s* citando un audio » sticker con sonido en 1 paso.\n` +
-        `> ♪ *${p}s* o *${p}saudio* sobre un audio » guarda el sonido 2 min para tu siguiente *${p}s*.`,
+        `> ① ▶ Video » sticker HD animado fluido con su audio (*-mute* para silenciar).\n` +
+        `> ② ♪ Audio » guarda el sonido 2 min para tu siguiente *${p}s*.\n` +
+        `> ③ ♫ Imagen/video + audio citado » sticker con sonido en 1 paso.\n` +
+        `> ④ ✄ *${p}scrop* / ◯ *${p}scircle* » recorte cuadrado o circular (o flags *-crop*, *-circle*).`,
     );
   }
 

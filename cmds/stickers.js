@@ -237,6 +237,7 @@ export function parseStickerText(rawText, msg, command = 's', isWm = false) {
       : 'default';
   let forceAudio = AUDIO_CMDS.has(command);
   let mute = false;
+  let showList = false;
 
   const flagTokens = [
     {
@@ -261,6 +262,12 @@ export function parseStickerText(rawText, msg, command = 's', isWm = false) {
       re: /(?:^|\s)--?(?:mute|m)(?=\s|$)/gi,
       apply: () => {
         mute = true;
+      },
+    },
+    {
+      re: /(?:^|\s)--?(?:list|lista)(?=\s|$)/gi,
+      apply: () => {
+        showList = true;
       },
     },
   ];
@@ -290,7 +297,7 @@ export function parseStickerText(rawText, msg, command = 's', isWm = false) {
       author = '';
     }
   }
-  return { mode, forceAudio, mute, isCancel, hasCustomMeta, packname, author };
+  return { mode, forceAudio, mute, showList, isCancel, hasCustomMeta, packname, author };
 }
 
 async function resolveAudioSourceFromTarget(target, targetInfo, sock, maxSeconds) {
@@ -316,7 +323,7 @@ async function sendNormalSticker(sock, chat, webpBuffer, isAnimated, quoted) {
 
 async function handleStickerCreate({ msg, sock, command, usedPrefix, text }) {
   const p = usedPrefix || '`';
-  const { mode, forceAudio, mute, isCancel, hasCustomMeta, packname, author } =
+  const { mode, forceAudio, mute, showList, isCancel, hasCustomMeta, packname, author } =
     parseStickerText(text, msg, command, false);
   const pairKey = `${msg.chat}_${msg.sender}`;
 
@@ -325,6 +332,16 @@ async function handleStickerCreate({ msg, sock, command, usedPrefix, text }) {
       return msg.reply('✅ Emparejamiento de sticker con audio cancelado.');
     }
     return msg.reply('ℹ️ No tienes ningún sticker o audio pendiente por emparejar.');
+  }
+
+  if (showList) {
+    return msg.reply(
+      `Responde a una imagen, video (hasta 60 s), sticker o audio con *${p}${command}*.\n` +
+        `• *${p}s* sobre video → sticker HD animado fluido con su audio hasta 60 s (*-mute* para silenciar).\n` +
+        `• *${p}scrop* / *${p}scircle* (o flags *-crop*, *-circle*) → recorte cuadrado o circular.\n` +
+        `• Imagen/video con *${p}s* citando un audio → sticker con sonido en 1 paso.\n` +
+        `• *${p}s* o *${p}saudio* sobre un audio → guarda el sonido 2 min para tu siguiente *${p}s*.`,
+    );
   }
 
   const selfInfo = classifyMedia(msg);
@@ -496,13 +513,7 @@ async function handleStickerCreate({ msg, sock, command, usedPrefix, text }) {
   }
 
   if (!target || !targetInfo) {
-    return msg.reply(
-      `Responde a una imagen, video (hasta 60 s), sticker o audio con *${p}${command}*.\n` +
-        `• *${p}s* sobre video → sticker HD animado fluido con su audio hasta 60 s (*-mute* para silenciar).\n` +
-        `• *${p}scrop* / *${p}scircle* (o flags *-crop*, *-circle*) → recorte cuadrado o circular.\n` +
-        `• Imagen/video con *${p}s* citando un audio → sticker con sonido en 1 paso.\n` +
-        `• *${p}s* o *${p}saudio* sobre un audio → guarda el sonido 2 min para tu siguiente *${p}s*.`,
-    );
+    return msg.reply(`✖ *Error:* Adjunta o cita una imagen, video, GIF o audio con *${p}${command}*.`);
   }
 
   // 3) Iniciar paso 1 sobre un audio

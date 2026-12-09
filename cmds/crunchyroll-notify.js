@@ -1,936 +1,800 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'fs'
-import os from 'os'
-import { join, dirname } from 'path'
-import { fileURLToPath } from 'url'
-import { randomUUID } from 'crypto'
+import fs from 'node:fs'
+import path from 'node:path'
+import crypto from 'node:crypto'
+import { fileURLToPath } from 'node:url'
+import { prefix as botPrefix } from '#utils'
 
-const __dirname = dirname(fileURLToPath(import.meta.url))
-const IS_TEST_CONTEXT = Boolean(process.env.NODE_TEST_CONTEXT)
-const TMP_DIR = join(__dirname, '../../../tmp/cr-notify')
-const DB_PATH = join(TMP_DIR, 'crunchyroll-seen.json')
-const CFG_PATH = join(TMP_DIR, 'crunchyroll-cfg.json')
-const CRED_CACHE_PATH = join(TMP_DIR, 'crunchyroll-creds-cache.json')
-const LOCAL_CREDENTIALS_PATH = join(__dirname, 'credentials.tv.json')
-
-if (!existsSync(TMP_DIR)) mkdirSync(TMP_DIR, { recursive: true })
-try { chmodSync(TMP_DIR, 0o700) } catch {}
-for (const sensitivePath of [DB_PATH, CFG_PATH, CRED_CACHE_PATH, LOCAL_CREDENTIALS_PATH]) {
-  if (existsSync(sensitivePath)) {
-    try { chmodSync(sensitivePath, 0o600) } catch {}
-  }
-}
-
-const CR_BASE = 'https://www.crunchyroll.com'
-const CR_BETA = 'https://beta-api.crunchyroll.com'
-const CR_AUTH_ENDPOINTS = [`${CR_BETA}/auth/v1/token`, `${CR_BASE}/auth/v1/token`]
-
-const CRUNCHYROLL_RS_ARTIFACTS = 'https://raw.githubusercontent.com/crunchy-labs/artifacts/main/credentials.json'
-const CREDENTIALS_TV_URL = 'https://raw.githubusercontent.com/vitalygashkov/crextractor/refs/heads/main/credentials.tv.json'
-const CREDENTIALS_MOBILE_URL = 'https://raw.githubusercontent.com/vitalygashkov/crextractor/refs/heads/main/credentials.mobile.json'
-
-// Respaldo actualizado a Crunchyroll Android TV v3.81.0 (build 22375) + cliente Web para etp_rt.
-const FALLBACK_CLIENT_ID = 'szrlf8xrlwge22mym1zg'
-const FALLBACK_CLIENT_SECRET = 'G0IDpzhSwICbTYDiS2dGMwicTw8eUMI0'
-const BASIC_ANON_FALLBACK = 'Basic c3pybGY4eHJsd2dlMjJteW0xemc6RzBJRHB6aFN3SUNiVFlEaVMyZEdNd2ljVHc4ZVVNSTA='
-const BASIC_AUTH_FALLBACK = BASIC_ANON_FALLBACK
-const WEB_BASIC_AUTH = 'Basic bm9haWhkZXZtXzZpeWcwYThsMHE6'
-const CR_UA_FALLBACK = 'Crunchyroll/ANDROIDTV/3.81.0_22375 (Android 16; en-US; sdk_gphone64_x86_64)'
-const NX_BASIC = 'Basic ZXI5bmdnMmtvNW9oaXJsYTUxaTI6VmwxVDBQbjhRWko2d3o0NnhYRGxIekRGUDV0Wlgxb3E='
-const NX_UA = 'Crunchyroll/ANDROIDTV/3.76.0_22366 (Android 12; en-US; SHIELD Android TV Build/SR1A.220624.014)'
-const CR_WEB_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36'
-
-function envNum(name, def, min = 0) {
-  const raw = process.env[name]
-  if (raw === undefined || raw === '') return def
-  const n = Number(raw)
-  return Number.isFinite(n) && n >= min ? n : def
-}
-
-const SEND_JID_DELAY_MS = envNum('CR_SEND_JID_DELAY_MS', 0, 0)
-const SEND_DELAY_MS     = envNum('CR_SEND_DELAY_MS', 0, 0)
-const BROWSE_TIMEOUT_MS = envNum('CR_BROWSE_TIMEOUT_MS', 20000, 1000)
-const TITLE_PACE_MS     = envNum('CR_TITLE_PACE_MS', 150, 0)
-const MAL_PACE_MS       = envNum('CR_MAL_PACE_MS', 250, 0)
-const DEBUG_LOCALE = process.env.CR_DEBUG_LOCALE === '1'
-const BROWSE_EN_ENABLED = process.env.CR_BROWSE_EN !== '0'
-
-const ANON_ETP_ID = randomUUID()
-const DEVICE_TYPE = 'ANDROIDTV'
-const DEVICE_NAME = 'emu64xa'
+const CURRENT_FILE_PATH = fileURLToPath(import.meta.url)
+const TMP_DIR = path.resolve('lib/system/tmp/cr-notify')
+const DB_PATH = path.join(TMP_DIR, 'crunchyroll-seen.json')
+const TRACKS_PATH = path.join(TMP_DIR, 'crunchyroll-tracks.json')
+const PENDING_PATH = path.join(TMP_DIR, 'crunchyroll-pending.json')
+const CFG_PATH = path.join(TMP_DIR, 'crunchyroll-cfg.json')
+const ANILIST_CACHE_PATH = path.join(TMP_DIR, 'anilist-titles.json')
 const MAX_SEEN = 2500
-const TRACKS_PATH = join(TMP_DIR, 'crunchyroll-tracks.json')
-const PENDING_PATH = join(TMP_DIR, 'crunchyroll-pending.json')
 const MAX_TRACKS = 2500
 const MAX_PENDING_ENTRIES = 300
 const MAX_DELIVERY_ATTEMPTS = 5
 const MAX_ALL_FAILED_ATTEMPTS = 24
+const PENDING_MAX_AGE_MS = 24 * 60 * 60_000
+
+const CR_BASE = 'https://www.crunchyroll.com'
+const CR_BETA = 'https://beta-api.crunchyroll.com'
+// Cloudflare desafía www.crunchyroll.com (403 "Just a moment..."); beta-api responde.
+// Probar beta primero en todos los grants de auth, www como respaldo.
+const CR_AUTH_ENDPOINTS = [`${CR_BETA}/auth/v1/token`, `${CR_BASE}/auth/v1/token`]
+const CREDENTIALS_URL = 'https://raw.githubusercontent.com/vitalygashkov/crextractor/refs/heads/main/credentials.tv.json'
+const BASIC_ANON_FALLBACK = 'Basic bmR0aTZicXlqcm9wNXZnZjF0dnU6elpIcS00SEJJVDlDb2FMcnBPREJjRVRCTUNHai1QNlg='
+const BASIC_AUTH_FALLBACK = 'Basic eTJhcnZqYjBoMHJndnRpemxvdnk6SlZWdndkSXBYdnhVLXFJQnZUMU04b1FUcjFxbFFKWDI='
+const CR_UA_FALLBACK = 'Crunchyroll/ANDROIDTV/3.76.0_22366 (Android 16; en-US; sdk_gphone64_x86_64)'
+const NX_BASIC = 'Basic ZXI5bmdnMmtvNW9oaXJsYTUxaTI6VmwxVDBQbjhRWko2d3o0NnhYRGxIekRGUDV0Wlgxb3E='
+const NX_UA = 'Crunchyroll/ANDROIDTV/3.76.0_22366 (Android 12; en-US; SHIELD Android TV Build/SR1A.220624.014)'
+const WEB_BASIC = 'Basic bm9haWhkZXZtXzZpeWcwYThsMHE6'
+const WEB_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
+const ENV_BASIC_ANON = (process.env.CR_BASIC_ANON || '').trim()
+const ENV_BASIC_AUTH = (process.env.CR_BASIC_AUTH || '').trim()
+const ENV_USER_AGENT = (process.env.CR_USER_AGENT || '').trim().replace(/[\u0000-\u001f\u007f]/g, '')
+
+const SEND_JID_DELAY_MS = envNum('CR_SEND_JID_DELAY_MS', 150)
+const SEND_DELAY_MS = envNum('CR_SEND_DELAY_MS', 100)
+const BROWSE_PARALLEL = envNum('CR_BROWSE_PARALLEL', 3, 1)
+const BROWSE_TIMEOUT_MS = envNum('CR_BROWSE_TIMEOUT_MS', 20000, 1000)
+const IMAGE_TIMEOUT_MS = envNum('CR_IMAGE_TIMEOUT_MS', 10000, 1000)
+const IMAGE_MAX_BYTES = 10 * 1024 * 1024
+const ANILIST_TIMEOUT_MS = envNum('CR_ANILIST_TIMEOUT_MS', 4000, 1)
+const ANILIST_CACHE_TTL_MS = 30 * 24 * 60 * 60_000
+const ANILIST_NO_MATCH_TTL_MS = 6 * 60 * 60_000
+const ANILIST_ERROR_TTL_MS = 2 * 60_000
+const ANILIST_CACHE_MAX_ENTRIES = 1000
 const CREDENTIAL_CACHE_MS = 6 * 60 * 60_000
 const CREDENTIAL_RETRY_MS = 15 * 60_000
-const COOKIE_TTL = 6 * 60 * 60_000
-const HEALTH_INTERVAL_MS = 30 * 60_000
+const COOKIE_TTL_MS = 6 * 60 * 60_000
+const DEFAULT_CR_NORMAL_PAGES = 2
+const DEFAULT_CR_PAGES = 5
+const MAX_CR_PAGES = 15
+const BROWSE_PAGE_SIZE = 100
+const BROWSE_PAGE_STEP = 95
+const DEEP_SCAN_INTERVAL_MS = envNum('CR_DEEP_SCAN_MINUTES', 10, 1) * 60_000
 
-const _stats = {
-  lastCheckAt: 0, lastSuccessAt: 0, lastError: null, lastErrorAt: 0,
-  consecutiveErrors: 0, consecutiveRateLimits: 0,
-  lastCycleMs: 0, lastNewCount: 0, lastTrackCount: 0, lastDeepScanAt: 0,
-  lastPagesFetched: 0,
+function getPrefix() {
+  return botPrefix.resolvePrefix()[0] || '`'
 }
 
-let BASIC_ANON = BASIC_ANON_FALLBACK
-let BASIC_AUTH = BASIC_AUTH_FALLBACK
-let CLIENT_ID = FALLBACK_CLIENT_ID
-let CLIENT_SECRET = FALLBACK_CLIENT_SECRET
-let CR_UA = CR_UA_FALLBACK
-let _credCache = { exp: 0, source: 'fallback', lastError: null }
-let _credRefresh = null
-
-// Circuit breaker global para evitar tormentas de 429 entre peticiones concurrentes.
-let _rateLimitUntil = 0
-
-const delay = ms => new Promise(r => setTimeout(r, ms))
-
-// --- TLS Fetch (impit + fallback seguro) ---
-let impitClientPromise = null
-let impitUnavailable = false
-
-async function getImpitClient() {
-  if (impitUnavailable) return null
-  if (!impitClientPromise) {
-    impitClientPromise = import('impit')
-      .then(({ Impit }) => new Impit({ browser: 'chrome' }))
-      .catch((err) => {
-        impitUnavailable = true
-        impitClientPromise = null
-        console.warn(`[CR-Notify] impit no disponible: ${err.message}`)
-        return null
-      })
+fs.mkdirSync(TMP_DIR, { recursive: true })
+try { fs.chmodSync(TMP_DIR, 0o700) } catch {}
+for (const file of [DB_PATH, TRACKS_PATH, PENDING_PATH, CFG_PATH, ANILIST_CACHE_PATH]) {
+  if (fs.existsSync(file)) {
+    try { fs.chmodSync(file, 0o600) } catch {}
   }
-  return impitClientPromise
+}
+try {
+  for (const entry of fs.readdirSync(TMP_DIR)) {
+    if (/\.tmp-\d+-[a-f0-9]+$/i.test(entry) || /^cr-img-\d+-[a-f0-9]+\.img$/i.test(entry)) {
+      try { fs.unlinkSync(path.join(TMP_DIR, entry)) } catch {}
+    }
+  }
+} catch {}
+
+const runtime = globalThis.__rembotCrunchyrollNotify ??= {}
+runtime.cronTimer ??= null
+runtime.autoStartTimer ??= null
+runtime.cronGen ??= 0
+runtime.cronRunning ??= false
+runtime.storedSock ??= null
+runtime.deviceId ??= null
+runtime.anonId ??= crypto.randomUUID()
+runtime.anonToken ??= null
+runtime.anonTokenExp ??= 0
+runtime.anonTokenRefresh ??= null
+runtime.accountToken ??= null
+runtime.accountTokenExp ??= 0
+runtime.accountTokenRefresh ??= null
+runtime.cookies ??= ''
+runtime.cookiesExp ??= 0
+runtime.preLoginPromise ??= null
+runtime.basicAnon ??= NX_BASIC
+runtime.basicAuth ??= NX_BASIC
+runtime.userAgent ??= NX_UA
+runtime.credentialCache ??= { exp: 0, source: 'fallback', lastError: null }
+runtime.credentialRefresh ??= null
+runtime.lock ??= Promise.resolve()
+runtime.stats ??= {}
+runtime.stats.lastCheckAt ??= 0
+runtime.stats.lastSuccessAt ??= 0
+runtime.stats.lastError ??= null
+runtime.stats.lastErrorAt ??= 0
+runtime.stats.lastNewCount ??= 0
+runtime.stats.lastTrackCount ??= 0
+runtime.stats.consecutiveErrors ??= 0
+runtime.stats.consecutiveRateLimits ??= 0
+runtime.stats.lastDeepScanAt ??= 0
+runtime.stats.lastCycleMs ??= 0
+runtime.stats.lastBrowseMs ??= 0
+
+applyOverrides()
+
+function envNum(name, fallback, min = 0) {
+  const value = process.env[name]
+  if (value === undefined || value === '') return fallback
+  const parsed = Number(value)
+  return Number.isFinite(parsed) && parsed >= min ? parsed : fallback
+}
+
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+let impit = null
+try {
+  const { Impit } = await import('impit')
+  impit = new Impit({ browser: 'chrome' })
+} catch {
+  console.warn('[CR-Notify] impit no está instalado; usando fetch nativo (Cloudflare puede bloquear). Instala con: npm i impit')
 }
 
 async function tlsFetch(url, options = {}) {
-  const impit = await getImpitClient()
-  if (!impit) return fetch(url, options)
+  const target = String(url)
+  if (!impit) return fetch(target, options)
   const headers = {}
   for (const [key, value] of Object.entries(options.headers || {})) {
     if (value !== undefined && value !== null && value !== '') headers[key] = value
   }
+  return impit.fetch(target, { ...options, headers })
+}
+
+function readSetCookies(response) {
+  const list = response.headers?.getSetCookie?.()
+  if (Array.isArray(list) && list.length) return list.map((cookie) => cookie.split(';')[0])
+  if (response.cookies && typeof response.cookies === 'object') return Object.entries(response.cookies).map(([key, value]) => `${key}=${value}`)
+  const raw = response.headers?.get?.('set-cookie')
+  return raw ? raw.split(/,(?=\s*[^;,\s]+=)/).map((cookie) => cookie.trim().split(';')[0]) : []
+}
+
+function atomicWrite(file, value) {
+  const temp = `${file}.tmp-${process.pid}-${crypto.randomUUID().slice(0, 8)}`
   try {
-    return await impit.fetch(String(url), { ...options, headers })
-  } catch (err) {
-    // Si ya expiró el timeout o se abortó la señal, no reintentar con una señal muerta.
-    if (options.signal?.aborted || err?.name === 'AbortError' || err?.name === 'TimeoutError') {
-      throw err
-    }
-    console.warn(`[CR-Notify] impit falló (${err.message}); reintentando con fetch nativo...`)
-    return fetch(url, { ...options, headers })
+    fs.writeFileSync(temp, JSON.stringify(value, null, 2), 'utf8')
+    try { fs.chmodSync(temp, 0o600) } catch {}
+    fs.renameSync(temp, file)
+  } catch (error) {
+    try { fs.unlinkSync(temp) } catch {}
+    throw error
   }
 }
 
-function writeJsonAtomic(path, value) {
-  const tmp = `${path}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`
+function loadJson(file, fallback) {
   try {
-    writeFileSync(tmp, JSON.stringify(value, null, 2), 'utf-8')
-    try { chmodSync(tmp, 0o600) } catch {}
-    renameSync(tmp, path)
-  } catch (err) {
-    try { unlinkSync(tmp) } catch {}
-    throw err
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'))
+    return parsed && typeof parsed === 'object' ? parsed : fallback
+  } catch {
+    return fallback
   }
 }
 
-export function isValidBasicCredential(value) {
+const rawAnilistDiskCache = loadJson(ANILIST_CACHE_PATH, {})
+const rawAnilistDiskEntries = rawAnilistDiskCache && typeof rawAnilistDiskCache === 'object' && !Array.isArray(rawAnilistDiskCache)
+  ? Object.entries(rawAnilistDiskCache)
+  : []
+const anilistCacheNow = Date.now()
+const anilistDiskCache = Object.fromEntries(rawAnilistDiskEntries
+  .filter(([, entry]) => entry && typeof entry.title === 'string' && Number.isFinite(entry.savedAt) && entry.savedAt <= anilistCacheNow && anilistCacheNow - entry.savedAt < ANILIST_CACHE_TTL_MS)
+  .sort((a, b) => a[1].savedAt - b[1].savedAt)
+  .slice(-ANILIST_CACHE_MAX_ENTRIES))
+if (Object.keys(anilistDiskCache).length !== rawAnilistDiskEntries.length) {
+  try { atomicWrite(ANILIST_CACHE_PATH, anilistDiskCache) } catch {}
+}
+const anilistMemoryCache = new Map()
+const anilistInFlight = new Map()
+
+function loadCfg() {
+  const cfg = loadJson(CFG_PATH, {})
+  if (cfg.targetJid && !cfg.targetJids) {
+    cfg.targetJids = [cfg.targetJid]
+    delete cfg.targetJid
+    saveCfg(cfg)
+  }
+  cfg.targetJids = [...new Set((Array.isArray(cfg.targetJids) ? cfg.targetJids : []).filter((jid) => typeof jid === 'string' && jid.trim()))]
+  return cfg
+}
+
+function saveCfg(cfg) {
+  atomicWrite(CFG_PATH, cfg)
+}
+
+function updateCfg(mutator) {
+  const cfg = loadCfg()
+  mutator(cfg)
+  cfg.targetJids = [...new Set((Array.isArray(cfg.targetJids) ? cfg.targetJids : []).filter((jid) => typeof jid === 'string' && jid.trim()))]
+  saveCfg(cfg)
+  return cfg
+}
+
+function loadSeen() {
+  const seen = loadJson(DB_PATH, [])
+  return Array.isArray(seen) ? [...new Set(seen.filter((id) => typeof id === 'string' && id))] : []
+}
+
+function saveSeen(ids) {
+  atomicWrite(DB_PATH, [...new Set(ids.filter((id) => typeof id === 'string' && id))].slice(-MAX_SEEN))
+}
+
+function loadTrackState() {
+  const state = loadJson(TRACKS_PATH, {})
+  if (!state || typeof state !== 'object' || Array.isArray(state)) return {}
+  return Object.fromEntries(Object.entries(state).filter(([, value]) => value && typeof value === 'object' && !Array.isArray(value)))
+}
+
+function saveTrackState(state) {
+  atomicWrite(TRACKS_PATH, Object.fromEntries(Object.entries(state).slice(-MAX_TRACKS)))
+}
+
+function loadPending() {
+  const raw = loadJson(PENDING_PATH, {})
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const now = Date.now()
+  const entries = Object.entries(raw).filter(([, entry]) => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false
+    const last = Number(entry.lastAttemptAt || entry.firstFailedAt || 0)
+    return !last || now - last < PENDING_MAX_AGE_MS
+  })
+  return Object.fromEntries(entries.slice(-MAX_PENDING_ENTRIES))
+}
+
+function savePending(pending) {
+  atomicWrite(PENDING_PATH, Object.fromEntries(Object.entries(pending).slice(-MAX_PENDING_ENTRIES)))
+}
+
+function rememberEpisodeTracks(state, episode) {
+  const previous = state[episode.id] || {}
+  const audioLocales = [...new Set([
+    ...(Array.isArray(previous.audioLocales) ? previous.audioLocales : []),
+    ...(previous.audioLocale ? [previous.audioLocale] : []),
+    ...(episode.audioLocale ? [episode.audioLocale] : []),
+  ])]
+  const subLocales = [...new Set([...(Array.isArray(previous.subLocales) ? previous.subLocales : []), ...(episode.subLocales || [])])]
+  const versionGuids = [...new Set([
+    ...(Array.isArray(previous.versionGuids) ? previous.versionGuids : []),
+    ...((Array.isArray(episode.versions) ? episode.versions : []).map((ver) => ver?.guid).filter(Boolean)),
+  ])]
+  delete state[episode.id]
+  state[episode.id] = {
+    audioLocale: episode.audioLocale || previous.audioLocale || '',
+    audioLocales,
+    subLocales,
+    versionGuids,
+  }
+}
+
+function getKnownAudioLocales(previous) {
+  return new Set([
+    ...(Array.isArray(previous?.audioLocales) ? previous.audioLocales : []),
+    ...(previous?.audioLocale ? [previous.audioLocale] : []),
+  ])
+}
+
+function backfillTrackField(state, episodeId, patch) {
+  const previous = state[episodeId] || {}
+  delete state[episodeId]
+  state[episodeId] = {
+    audioLocale: previous.audioLocale || '',
+    audioLocales: Array.isArray(previous.audioLocales)
+      ? previous.audioLocales
+      : (previous.audioLocale ? [previous.audioLocale] : []),
+    subLocales: Array.isArray(previous.subLocales) ? previous.subLocales : [],
+    ...(Array.isArray(previous.versionGuids) ? { versionGuids: previous.versionGuids } : {}),
+    ...patch,
+  }
+}
+
+function markVersionGuidSeen(parentId, guid) {
+  if (!parentId || !guid) return
+  const tracks = loadTrackState()
+  const previous = tracks[parentId] || {}
+  const versionGuids = [...new Set([...(Array.isArray(previous.versionGuids) ? previous.versionGuids : []), guid])]
+  backfillTrackField(tracks, parentId, { versionGuids })
+  saveTrackState(tracks)
+}
+
+function isValidBasic(value) {
   if (typeof value !== 'string' || !/^Basic [A-Za-z0-9+/]+={0,2}$/.test(value) || value.length > 512) return false
   try {
     const decoded = Buffer.from(value.slice(6), 'base64').toString('utf8')
     const separator = decoded.indexOf(':')
     return separator > 0 && separator < decoded.length - 1 && !/[\u0000-\u001f\u007f]/.test(decoded)
-  } catch { return false }
-}
-
-export function extractBasicClientPair(basicHeader) {
-  if (!isValidBasicCredential(basicHeader)) return null
-  try {
-    const decoded = Buffer.from(basicHeader.slice(6), 'base64').toString('utf8')
-    const separator = decoded.indexOf(':')
-    if (separator <= 0 || separator >= decoded.length - 1) return null
-    return {
-      clientId: decoded.slice(0, separator),
-      clientSecret: decoded.slice(separator + 1),
-    }
   } catch {
-    return null
+    return false
   }
 }
 
-function parseClientVersion(value, versionCode = null) {
-  if (typeof value !== 'string' || !value.trim() || value.length > 48) return null
-  const trimmed = value.trim()
-  const parenMatch = trimmed.match(/^((?:\d+\.){1,3}\d+)\s*\((\d{2,10})\)$/)
-  if (parenMatch) return { version: parenMatch[1], build: parenMatch[2] }
-  const plainMatch = trimmed.match(/^((?:\d+\.){1,3}\d+)(?:[_-](\d{2,10}))?$/)
-  if (!plainMatch) return null
-  const build = plainMatch[2] || (versionCode && /^\d{2,10}$/.test(String(versionCode).trim()) ? String(versionCode).trim() : null)
-  return build ? { version: plainMatch[1], build } : null
+function parseClientVersion(value) {
+  if (typeof value !== 'string' || value.length > 48) return null
+  const match = value.match(/^((?:\d+\.){1,3}\d+) \((\d{3,8})\)$/)
+  return match ? { version: match[1], build: match[2] } : null
 }
 
-function buildUserAgent(version, build, platform = 'ANDROIDTV') {
-  return `Crunchyroll/${platform}/${version}_${build} (Android 16; en-US; sdk_gphone64_x86_64)`
-}
-
-function buildBasicAuth(clientId, clientSecret) {
+function buildBasic(clientId, clientSecret) {
   if (typeof clientId !== 'string' || typeof clientSecret !== 'string') return null
   if (!clientId || !clientSecret || clientId.length > 128 || clientSecret.length > 128) return null
   if (/[\u0000-\u001f\u007f]/.test(clientId + clientSecret)) return null
-  const b64 = 'Basic ' + Buffer.from(`${clientId}:${clientSecret}`).toString('base64')
-  return isValidBasicCredential(b64) ? b64 : null
+  const basic = `Basic ${Buffer.from(`${clientId}:${clientSecret}`).toString('base64')}`
+  return isValidBasic(basic) ? basic : null
 }
 
-export function parseCrunchyrollCredentialsPayload(credentials) {
-  if (!credentials || typeof credentials !== 'object') {
-    throw new Error('JSON de credenciales vacío')
-  }
-
-  const profileEntry = credentials.android_tv
-    ? { data: credentials.android_tv, platform: 'ANDROIDTV' }
-    : credentials.android_phone
-      ? { data: credentials.android_phone, platform: 'ANDROID' }
-      : null
-
-  if (profileEntry && typeof profileEntry.data === 'object') {
-    const p = profileEntry.data
-    const client = parseClientVersion(p.version, p.version_code || p.build)
-    if (!client) throw new Error('versión inválida')
-    const rawToken = typeof p.basic_auth_token === 'string' && p.basic_auth_token.trim()
-      ? (p.basic_auth_token.trim().startsWith('Basic ') ? p.basic_auth_token.trim() : `Basic ${p.basic_auth_token.trim()}`)
-      : null
-    const fromPair = buildBasicAuth(p.client_id || p.id, p.client_secret || p.secret)
-    const authorization = isValidBasicCredential(rawToken) ? rawToken : fromPair
-    if (!isValidBasicCredential(authorization)) throw new Error('authorization inválida')
-    const pair = extractBasicClientPair(authorization)
-    return {
-      authorization,
-      basicAuth: fromPair || authorization,
-      clientId: p.client_id || p.id || pair?.clientId || '',
-      clientSecret: p.client_secret || p.secret || pair?.clientSecret || '',
-      client,
-      platform: profileEntry.platform,
-    }
-  }
-
-  const client = parseClientVersion(credentials.version, credentials.version_code || credentials.build)
-  if (!client) throw new Error('versión inválida')
-  const fromEncoded = typeof credentials.encoded === 'string' && credentials.encoded.trim()
-    ? `Basic ${credentials.encoded.trim()}`
-    : null
-  const fromPair = buildBasicAuth(credentials.client_id || credentials.id, credentials.client_secret || credentials.secret)
-  const candidateAuth = [credentials.authorization, fromEncoded, fromPair].find(isValidBasicCredential) || null
-  if (!candidateAuth) throw new Error('authorization inválida')
-  const pair = extractBasicClientPair(candidateAuth)
-  return {
-    authorization: candidateAuth,
-    basicAuth: fromPair || candidateAuth,
-    clientId: credentials.client_id || credentials.id || pair?.clientId || '',
-    clientSecret: credentials.client_secret || credentials.secret || pair?.clientSecret || '',
-    client,
-    platform: credentials.platform === 'ANDROID' ? 'ANDROID' : 'ANDROIDTV',
-  }
+function applyFallbackCredentials() {
+  runtime.basicAnon = NX_BASIC
+  runtime.basicAuth = NX_BASIC
+  runtime.userAgent = NX_UA
+  applyOverrides()
 }
 
-export function extractEtpRtToken(rawInput) {
-  const trimmed = String(rawInput || '').trim()
-  if (!trimmed) return null
-  const cookieMatch = trimmed.match(/(?:^|;\s*)etp_rt=([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})(?:;|$)/i)
-  if (cookieMatch) return cookieMatch[1]
-  if (/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(trimmed)) return trimmed
-  return null
+function applyOverrides() {
+  if (isValidBasic(ENV_BASIC_ANON)) runtime.basicAnon = ENV_BASIC_ANON
+  if (isValidBasic(ENV_BASIC_AUTH)) runtime.basicAuth = ENV_BASIC_AUTH
+  if (ENV_USER_AGENT) runtime.userAgent = ENV_USER_AGENT
 }
 
-let _lockChain = Promise.resolve()
-async function withGlobalLock(fn) {
-  const prev = _lockChain
-  let release
-  _lockChain = new Promise(r => { release = r })
-  await prev
-  try { return await fn() } finally { release() }
+function applyCredentials(authorization, client, basicAuth) {
+  runtime.basicAnon = authorization
+  runtime.basicAuth = basicAuth || authorization || NX_BASIC
+  runtime.userAgent = `Crunchyroll/ANDROIDTV/${client.version}_${client.build} (Android 16; en-US; sdk_gphone64_x86_64)`
+  applyOverrides()
 }
 
-// --- Persistencia (cfg, seen, tracks, pending) ---
-function loadCfg() {
-  try {
-    const cfg = JSON.parse(readFileSync(CFG_PATH, 'utf-8'))
-    if (cfg.targetJid && !cfg.targetJids) {
-      cfg.targetJids = [cfg.targetJid]
-      delete cfg.targetJid
-      saveCfg(cfg)
-    }
-    if (!Array.isArray(cfg.targetJids)) cfg.targetJids = cfg.targetJids ? [cfg.targetJids] : []
-    cfg.targetJids = [...new Set(cfg.targetJids.filter(j => typeof j === 'string' && j.trim()))]
-    return cfg
-  } catch { return { targetJids: [] } }
+function sessionUA(cfg) {
+  return cfg?.loggedIn && cfg.authMode === 'web' ? WEB_UA : runtime.userAgent
 }
-function saveCfg(d) { writeJsonAtomic(CFG_PATH, d) }
 
-let DEVICE_ID = (() => {
-  if (IS_TEST_CONTEXT) return randomUUID()
-  try {
-    const cfg = loadCfg()
-    if (cfg.deviceId) return cfg.deviceId
-    const uuid = randomUUID()
-    cfg.deviceId = uuid
-    saveCfg(cfg)
-    return uuid
-  } catch {
-    return randomUUID()
-  }
-})()
-
-function loadSeen() {
-  try {
-    const ids = JSON.parse(readFileSync(DB_PATH, 'utf-8'))
-    return Array.isArray(ids) ? [...new Set(ids.filter(id => typeof id === 'string' && id))] : []
-  } catch { return [] }
+function describeBasicSource(value) {
+  if (value === ENV_BASIC_AUTH && ENV_BASIC_AUTH) return 'env'
+  if (value === ENV_BASIC_ANON && ENV_BASIC_ANON) return 'env'
+  if (value === NX_BASIC) return 'nx'
+  if (value === BASIC_AUTH_FALLBACK || value === BASIC_ANON_FALLBACK) return 'fallback'
+  return runtime.credentialCache.source === 'crextractor' ? 'crextractor' : 'personalizada'
 }
-function saveSeen(ids) { writeJsonAtomic(DB_PATH, [...new Set(ids)].slice(-MAX_SEEN)) }
 
-async function fetchCredentialsFrom(url) {
-  const res = await fetch(url, {
-    headers: { Accept: 'application/json', 'User-Agent': CR_WEB_UA },
-    redirect: 'follow',
-    signal: AbortSignal.timeout(10_000),
+async function fetchCredentials() {
+  const response = await fetch(CREDENTIALS_URL, {
+    headers: { Accept: 'application/json' },
+    redirect: 'error',
+    signal: AbortSignal.timeout(5000),
   })
-  if (!res.ok) throw new Error(`HTTP ${res.status}`)
-  const raw = await res.text()
-  if (raw.length > 64 * 1024) throw new Error('respuesta demasiado grande')
-  return parseCrunchyrollCredentialsPayload(JSON.parse(raw))
-}
-
-function applyCredentials(parsed) {
-  BASIC_ANON = parsed.authorization
-  BASIC_AUTH = parsed.basicAuth || parsed.authorization
-  if (parsed.clientId) CLIENT_ID = parsed.clientId
-  if (parsed.clientSecret) CLIENT_SECRET = parsed.clientSecret
-  CR_UA = buildUserAgent(parsed.client.version, parsed.client.build, parsed.platform || 'ANDROIDTV')
-}
-
-function saveCachedRemoteCredentials(parsed, source) {
-  if (IS_TEST_CONTEXT) return
-  try {
-    writeJsonAtomic(CRED_CACHE_PATH, {
-      version: `${parsed.client.version} (${parsed.client.build})`,
-      client_id: parsed.clientId,
-      client_secret: parsed.clientSecret,
-      authorization: parsed.authorization,
-      platform: parsed.platform || 'ANDROIDTV',
-      source,
-      savedAt: Date.now(),
-    })
-  } catch {}
+  if (!response.ok) throw new Error(`HTTP ${response.status}`)
+  const raw = await response.text()
+  if (raw.length > 32 * 1024) throw new Error('respuesta demasiado grande')
+  const data = JSON.parse(raw)
+  const client = parseClientVersion(data?.version)
+  if (!isValidBasic(data?.authorization) || !client) throw new Error('credenciales remotas inválidas')
+  return { authorization: data.authorization, client, basicAuth: buildBasic(data.client_id, data.client_secret) }
 }
 
 async function refreshCredentials(force = false) {
-  if (_credRefresh) return _credRefresh
-  if (!force && _credCache.exp && Date.now() < _credCache.exp) return
+  if (runtime.credentialRefresh) return runtime.credentialRefresh
+  if (!force && runtime.credentialCache.exp && Date.now() < runtime.credentialCache.exp) return
 
-  _credRefresh = (async () => {
-    const remoteSources = [
-      { name: 'crunchyroll-rs', url: CRUNCHYROLL_RS_ARTIFACTS },
-      { name: 'crextractor-tv', url: CREDENTIALS_TV_URL },
-      { name: 'crextractor-mobile', url: CREDENTIALS_MOBILE_URL },
-    ]
-    const errors = []
-
-    for (const src of remoteSources) {
-      try {
-        const parsed = await fetchCredentialsFrom(src.url)
-        applyCredentials(parsed)
-        saveCachedRemoteCredentials(parsed, src.name)
-        _credCache = { exp: Date.now() + CREDENTIAL_CACHE_MS, source: src.name, lastError: null }
-        console.log(`[CR-Notify] Credenciales desde ${src.name} (v${parsed.client.version}, build ${parsed.client.build}).`)
-        return
-      } catch (err) {
-        errors.push(`${src.name}: ${err.message}`)
-        console.log(`[CR-Notify] Fuente ${src.name} no disponible (${err.message}); probando respaldo...`)
+  runtime.credentialRefresh = (async () => {
+    try {
+      const current = await fetchCredentials()
+      applyCredentials(current.authorization, current.client, current.basicAuth)
+      const hasEnvOverride = isValidBasic(ENV_BASIC_ANON) || isValidBasic(ENV_BASIC_AUTH) || Boolean(ENV_USER_AGENT)
+      runtime.credentialCache = {
+        exp: Date.now() + CREDENTIAL_CACHE_MS,
+        source: hasEnvOverride ? 'crextractor+env' : 'crextractor',
+        lastError: null,
       }
-    }
-
-    for (const [localName, filePath] of [['local', LOCAL_CREDENTIALS_PATH], ['disk-cache', CRED_CACHE_PATH]]) {
-      try {
-        if (!existsSync(filePath)) continue
-        const parsed = parseCrunchyrollCredentialsPayload(JSON.parse(readFileSync(filePath, 'utf-8')))
-        applyCredentials(parsed)
-        _credCache = {
-          exp: Date.now() + CREDENTIAL_CACHE_MS,
-          source: localName,
-          lastError: errors.join(' | ') || null,
-        }
-        console.log(`[CR-Notify] Credenciales cargadas desde ${localName} (v${parsed.client.version}, build ${parsed.client.build}).`)
-        return
-      } catch (localErr) {
-        errors.push(`${localName}: ${localErr.message}`)
-      }
-    }
-
-    const combinedError = errors.join(' | ')
-    _credCache.lastError = combinedError || null
-    const sourceIsFallback = _credCache.source === 'fallback' || _credCache.source === 'stale'
-    if (sourceIsFallback || !isValidBasicCredential(BASIC_ANON)) {
-      BASIC_ANON = BASIC_ANON_FALLBACK
-      BASIC_AUTH = BASIC_AUTH_FALLBACK
-      CLIENT_ID = FALLBACK_CLIENT_ID
-      CLIENT_SECRET = FALLBACK_CLIENT_SECRET
-      CR_UA = CR_UA_FALLBACK
-      _credCache = {
+      console.log(`[CR-Notify] Credenciales actualizadas (v${current.client.version}, build ${current.client.build}).`)
+    } catch (error) {
+      const lastError = `crextractor: ${error.message}`
+      console.warn(`[CR-Notify] Credenciales remotas no disponibles: ${error.message}. Usando fallback.`)
+      applyFallbackCredentials()
+      const hasEnvOverride = isValidBasic(ENV_BASIC_ANON) || isValidBasic(ENV_BASIC_AUTH) || Boolean(ENV_USER_AGENT)
+      runtime.credentialCache = {
         exp: Date.now() + CREDENTIAL_RETRY_MS,
-        source: 'fallback',
-        lastError: combinedError || null,
+        source: hasEnvOverride ? 'env' : 'fallback',
+        lastError,
       }
-      console.log(`[CR-Notify] Usando credenciales AndroidTV integradas v3.81.0 (${combinedError || 'sin red'}).`)
-    } else {
-      _credCache.exp = Date.now() + CREDENTIAL_RETRY_MS
-      console.log('[CR-Notify] Fuentes remotas no respondieron; se conserva la credencial activa y se reintentará pronto.')
     }
-  })().finally(() => {
-    _credRefresh = null
-  })
+  })().finally(() => { runtime.credentialRefresh = null })
 
-  return _credRefresh
+  return runtime.credentialRefresh
 }
-
-// --- PreLogin con single-flight (evita múltiples preLogin ante 403 simultáneos) ---
-let _cookies = ''
-let _cookiesExp = 0
-let _preLoginPromise = null
 
 async function preLogin(force = false) {
-  if (!force && _cookies && Date.now() < _cookiesExp) return
-  if (_preLoginPromise) return _preLoginPromise
-  _preLoginPromise = (async () => {
+  if (!force && runtime.cookies && Date.now() < runtime.cookiesExp) return
+  if (runtime.preLoginPromise) return runtime.preLoginPromise
+  runtime.preLoginPromise = (async () => {
     await refreshCredentials()
     try {
-      const res = await tlsFetch(CR_BASE, { headers: { 'User-Agent': CR_UA }, signal: AbortSignal.timeout(10_000) })
-      const raw = res.headers.getSetCookie?.() || []
-      _cookies = raw.map(c => c.split(';')[0]).join('; ')
-      if (!_cookies && res.cookies && typeof res.cookies === 'object') {
-        _cookies = Object.entries(res.cookies).map(([k, v]) => `${k}=${v}`).join('; ')
+      const response = await tlsFetch(CR_BASE, {
+        headers: { 'User-Agent': runtime.userAgent },
+        signal: AbortSignal.timeout(15000),
+      })
+      const cookies = readSetCookies(response).join('; ')
+      if (cookies) {
+        runtime.cookies = cookies
+        runtime.cookiesExp = Date.now() + COOKIE_TTL_MS
       }
-      _cookiesExp = Date.now() + COOKIE_TTL
     } catch {}
-  })().finally(() => {
-    _preLoginPromise = null
-  })
-  return _preLoginPromise
+  })().finally(() => { runtime.preLoginPromise = null })
+  return runtime.preLoginPromise
 }
 
-async function postAuthToken(formParams, { authorization, userAgent = CR_UA, extraCookies = '', timeoutMs = 15_000 } = {}) {
-  const cookieHeader = [extraCookies, _cookies].filter(Boolean).join('; ')
-  let lastRes = null
-  let lastErr = null
-
+// POST de auth contra cada endpoint de CR_AUTH_ENDPOINTS (beta primero, www de
+// respaldo). Añade Accept: application/json. Devuelve la primera respuesta OK o
+// una 400/401 con cuerpo JSON (error de credenciales, no del host); si todas
+// fallan, devuelve la última respuesta para que el llamador vea el error real.
+async function postAuthToken({ method = 'POST', headers = {}, body, signal } = {}) {
+  let lastResponse = null
+  let lastError = null
   for (const endpoint of CR_AUTH_ENDPOINTS) {
     try {
-      const headers = {
-        'Authorization': authorization,
-        'Accept': 'application/json',
-        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-        'User-Agent': userAgent,
-        'ETP-Anonymous-ID': ANON_ETP_ID,
-      }
-      if (cookieHeader) headers['Cookie'] = cookieHeader
-
-      const res = await tlsFetch(endpoint, {
-        method: 'POST',
-        headers,
-        body: new URLSearchParams(formParams).toString(),
-        signal: AbortSignal.timeout(timeoutMs),
+      const response = await tlsFetch(endpoint, {
+        method,
+        headers: { Accept: 'application/json', ...headers },
+        body,
+        signal,
       })
-      lastRes = res
-      const ct = String(res.headers.get('content-type') || '').toLowerCase()
-      if (res.ok || ((res.status === 400 || res.status === 401) && ct.includes('json'))) {
-        return res
+      lastResponse = response
+      const contentType = String(response.headers?.get?.('content-type') || '').toLowerCase()
+      if (response.ok || ((response.status === 400 || response.status === 401) && contentType.includes('json'))) {
+        return response
       }
-    } catch (err) {
-      lastErr = err
+    } catch (error) {
+      lastError = error
     }
   }
-
-  if (lastRes) return lastRes
-  throw lastErr || new Error('No se pudo conectar con el servidor de autenticación de Crunchyroll')
+  if (lastResponse) return lastResponse
+  throw lastError || new Error('No se pudo conectar con el servidor de autenticación de Crunchyroll')
 }
 
-// --- Gestión de tokens con single-flight e invalidación segura ---
-let _token = null
-let _tokenExp = 0
-let _tokenPromise = null
-
-function invalidateToken(usedToken) {
-  if (usedToken && _token && _token !== usedToken) return
-  _token = null
-  _tokenExp = 0
-  _cookiesExp = 0
-  const cfg = loadCfg()
-  if (cfg.loggedIn && (!usedToken || cfg.accessToken === usedToken)) {
-    delete cfg.accessToken
-    delete cfg.tokenExp
-    saveCfg(cfg)
-  }
-}
-
-async function getAnonToken() {
-  if (_token && Date.now() < _tokenExp - 30_000) return _token
-  await refreshCredentials()
-
-  const buildAnonParams = (withClient = true) => {
-    const params = {
+async function requestAnonToken(basicHeader, userAgent) {
+  const response = await postAuthToken({
+    method: 'POST',
+    headers: {
+      Authorization: basicHeader,
+      'Content-Type': 'application/x-www-form-urlencoded',
+      'User-Agent': userAgent,
+      'ETP-Anonymous-ID': runtime.anonId,
+      Cookie: runtime.cookies,
+    },
+    body: new URLSearchParams({
       grant_type: 'client_id',
       scope: 'offline_access',
-      device_id: DEVICE_ID,
-      device_name: DEVICE_NAME,
-      device_type: DEVICE_TYPE,
-    }
-    if (withClient) {
-      params.client_id = CLIENT_ID
-      params.client_secret = CLIENT_SECRET
-    }
-    return params
-  }
-
-  let res = await postAuthToken(buildAnonParams(), { authorization: BASIC_ANON })
-  let errBody = ''
-
-  if (!res.ok) {
-    errBody = await res.text().catch(() => '')
-    const isClientInactive = (res.status === 401 || res.status === 400)
-      && /client_inactive|invalid_client|invalid_grant|unauthorized/i.test(errBody)
-
-    if (isClientInactive) {
-      console.log('[CR-Notify] Credencial anónima rechazada; forzando recarga de fuentes remotas...')
-      _credCache.exp = 0
-      _credCache.source = 'stale'
-      _cookiesExp = 0
-      try {
-        await refreshCredentials(true)
-        await preLogin(true)
-        res = await postAuthToken(buildAnonParams(), { authorization: BASIC_ANON })
-        if (!res.ok) errBody = await res.text().catch(() => '')
-      } catch (refreshErr) {
-        console.error('[CR-Notify] Refresh de emergencia falló:', refreshErr.message)
-      }
-    }
-
-    if (!res.ok && [401, 400, 403].includes(res.status) && BASIC_ANON !== NX_BASIC) {
-      console.log('[CR-Notify] Probando Basic NX de respaldo...')
-      try {
-        await preLogin(true)
-        res = await postAuthToken(buildAnonParams(false), { authorization: NX_BASIC, userAgent: NX_UA })
-        if (!res.ok) errBody = await res.text().catch(() => '')
-      } catch (nxErr) {
-        console.error('[CR-Notify] Basic NX falló:', nxErr.message)
-      }
-    }
-
-    if (!res.ok) {
-      const err = new Error(`Auth anónima HTTP ${res.status}: ${errBody.slice(0, 80)}`)
-      err.status = res.status
-      throw err
-    }
-  }
-
-  const data = await res.json()
-  _token = data.access_token
-  _tokenExp = Date.now() + (data.expires_in || 3600) * 1000
-  return _token
-}
-
-async function loginWithEtpRtToken(rawToken) {
-  const etpRt = extractEtpRtToken(rawToken)
-  if (!etpRt) throw new Error('Token etp_rt inválido (debe tener formato UUID).')
-  const res = await postAuthToken(
-    {
-      device_id: DEVICE_ID,
-      device_type: 'Firefox on Windows',
-      grant_type: 'etp_rt_cookie',
-    },
-    {
-      authorization: WEB_BASIC_AUTH,
-      userAgent: CR_WEB_UA,
-      extraCookies: `etp_rt=${etpRt}`,
-      timeoutMs: 20_000,
-    },
-  )
-  if (!res.ok) {
-    const e = await res.json().catch(() => ({}))
-    throw new Error(e.error_description || e.error || `HTTP ${res.status}`)
-  }
-  const data = await res.json()
-  const cfg = loadCfg()
-  Object.assign(cfg, {
-    accessToken: data.access_token,
-    refreshToken: data.refresh_token || etpRt,
-    authGrantMode: 'etp_rt_cookie',
-    tokenExp: Date.now() + (data.expires_in || 300) * 1000,
-    accountId: data.account_id || null,
-    loggedIn: true,
+      device_id: getDeviceId(),
+      device_type: 'ANDROIDTV',
+    }).toString(),
+    signal: AbortSignal.timeout(15000),
   })
-  saveCfg(cfg)
-  _token = data.access_token
-  _tokenExp = cfg.tokenExp
+
+  if (!response.ok) {
+    const detail = (await response.text().catch(() => '')).slice(0, 160)
+    const err = new Error(`Auth anónima HTTP ${response.status}: ${detail}`)
+    err.status = response.status
+    throw err
+  }
+  const data = await parseJsonResponse(response, '/auth/v1/token')
+  if (!data?.access_token) throw new Error('Auth anónima sin access_token')
   return data
 }
 
-async function loginWithAccount(emailOrToken, password) {
-  const maybeEtpRt = !password ? extractEtpRtToken(emailOrToken) : extractEtpRtToken(`${emailOrToken} ${password}`)
-  if (maybeEtpRt) return loginWithEtpRtToken(maybeEtpRt)
+async function getAnonToken({ forceRefresh = false } = {}) {
+  if (!forceRefresh && runtime.anonToken && Date.now() < runtime.anonTokenExp - 30_000) {
+    return runtime.anonToken
+  }
+  if (runtime.anonTokenRefresh) return runtime.anonTokenRefresh
 
-  await refreshCredentials()
-  const res = await postAuthToken(
-    {
+  runtime.anonTokenRefresh = (async () => {
+    await refreshCredentials()
+    await preLogin(forceRefresh)
+
+    const attempts = [
+      { basic: runtime.basicAnon, ua: runtime.userAgent },
+      ...(runtime.basicAnon !== NX_BASIC ? [{ basic: NX_BASIC, ua: NX_UA }] : []),
+      ...(runtime.basicAnon !== BASIC_ANON_FALLBACK ? [{ basic: BASIC_ANON_FALLBACK, ua: CR_UA_FALLBACK }] : []),
+    ]
+
+    let lastError = null
+    for (let i = 0; i < attempts.length; i++) {
+      const candidate = attempts[i]
+      try {
+        const data = await requestAnonToken(candidate.basic, candidate.ua)
+        runtime.anonToken = data.access_token
+        runtime.anonTokenExp = Date.now() + (data.expires_in || 300) * 1000
+        return runtime.anonToken
+      } catch (error) {
+        lastError = error
+        if (error.status !== 401 && error.status !== 403) break
+        if (i === 0) await preLogin(true)
+      }
+    }
+    throw lastError || new Error('No se pudo obtener token anónimo')
+  })().finally(() => { runtime.anonTokenRefresh = null })
+
+  return runtime.anonTokenRefresh
+}
+
+function getDeviceId() {
+  if (runtime.deviceId) return runtime.deviceId
+  const cfg = loadCfg()
+  if (cfg.deviceId) {
+    runtime.deviceId = cfg.deviceId
+    return runtime.deviceId
+  }
+  const generated = crypto.randomUUID()
+  runtime.deviceId = generated
+  updateCfg((draft) => {
+    draft.deviceId ||= generated
+    runtime.deviceId = draft.deviceId
+  })
+  return runtime.deviceId
+}
+
+async function parseJsonResponse(response, label) {
+  const raw = await response.text()
+  try {
+    return JSON.parse(raw)
+  } catch {
+    throw new Error(`Respuesta no-JSON en ${label}: ${raw.slice(0, 120)}`)
+  }
+}
+
+async function loginWithEtpRt(etpRt) {
+  const response = await postAuthToken({
+    method: 'POST',
+    headers: {
+      Authorization: WEB_BASIC,
+      'Content-Type': 'application/x-www-form-urlencoded',
+      'User-Agent': WEB_UA,
+      Cookie: `etp_rt=${etpRt}`,
+    },
+    body: new URLSearchParams({ grant_type: 'etp_rt_cookie' }).toString(),
+    signal: AbortSignal.timeout(20_000),
+  })
+  if (!response.ok) {
+    const error = await response.json().catch(() => ({}))
+    throw new Error(error.error_description || error.error || `HTTP ${response.status}`)
+  }
+  const data = await parseJsonResponse(response, '/auth/v1/token')
+  if (!data.access_token) throw new Error('respuesta sin access_token')
+  const tokenExp = Date.now() + (data.expires_in || 300) * 1000
+  updateCfg((cfg) => {
+    Object.assign(cfg, {
+      accessToken: data.access_token,
+      refreshToken: data.refresh_token || null,
+      tokenExp,
+      accountId: data.account_id || null,
+      loggedIn: true,
+      authMode: 'web',
+      etpRt,
+    })
+  })
+  runtime.accountToken = data.access_token
+  runtime.accountTokenExp = tokenExp
+}
+
+async function loginWithAccount(email, password) {
+  await preLogin()
+  const response = await postAuthToken({
+    method: 'POST',
+    headers: {
+      Authorization: runtime.basicAuth,
+      'Content-Type': 'application/x-www-form-urlencoded',
+      'User-Agent': runtime.userAgent,
+      'ETP-Anonymous-ID': runtime.anonId,
+      Cookie: runtime.cookies,
+    },
+    body: new URLSearchParams({
       grant_type: 'password',
-      username: emailOrToken,
+      username: email,
       password,
       scope: 'offline_access',
-      client_id: CLIENT_ID,
-      client_secret: CLIENT_SECRET,
-      device_id: DEVICE_ID,
-      device_name: DEVICE_NAME,
-      device_type: DEVICE_TYPE,
-    },
-    { authorization: BASIC_AUTH, timeoutMs: 20_000 },
-  )
-  if (!res.ok) {
-    const e = await res.json().catch(() => ({}))
-    const reason = e.error_description || e.error || `HTTP ${res.status}`
-    throw new Error(`${reason} (también puedes usar .crlogin <etp_rt> desde las cookies del navegador)`)
-  }
-  const data = await res.json()
-  const cfg = loadCfg()
-  Object.assign(cfg, {
-    accessToken: data.access_token,
-    refreshToken: data.refresh_token || null,
-    authGrantMode: 'refresh_token',
-    tokenExp: Date.now() + (data.expires_in || 300) * 1000,
-    accountId: data.account_id || null,
-    loggedIn: true,
+      device_id: getDeviceId(),
+      device_type: 'ANDROIDTV',
+    }).toString(),
+    signal: AbortSignal.timeout(20_000),
   })
-  saveCfg(cfg)
-  _token = data.access_token
-  _tokenExp = cfg.tokenExp
-  return data
-}
-
-function readAniDLRefreshToken() {
-  const candidates = [
-    process.env.ANIDL_DIR,
-    process.env.ZERO_TWO_ANIDL_DIR,
-    join(os.homedir(), 'anidl'),
-    join(__dirname, '../anime'),
-    join(__dirname, '../../../anidl'),
-  ].filter(Boolean)
-
-  for (const dir of candidates) {
-    const ymlPath = join(dir, 'config', 'cr_token.yml')
-    try {
-      if (!existsSync(ymlPath)) continue
-      const content = readFileSync(ymlPath, 'utf-8')
-      const match = content.match(/^\s*refresh_token\s*:\s*['"]?([A-Za-z0-9._-]+)['"]?/m)
-      if (match?.[1]) return match[1].trim()
-    } catch {}
+  if (!response.ok) {
+    const error = await response.json().catch(() => ({}))
+    throw new Error(error.error_description || error.error || `HTTP ${response.status}`)
   }
-  return null
+  const data = await parseJsonResponse(response, '/auth/v1/token')
+  if (!data.access_token) throw new Error('respuesta sin access_token')
+  const tokenExp = Date.now() + (data.expires_in || 300) * 1000
+  updateCfg((cfg) => {
+    Object.assign(cfg, {
+      accessToken: data.access_token,
+      refreshToken: data.refresh_token || null,
+      tokenExp,
+      accountId: data.account_id || null,
+      loggedIn: true,
+      authMode: 'tv',
+    })
+    delete cfg.etpRt
+  })
+  runtime.accountToken = data.access_token
+  runtime.accountTokenExp = tokenExp
 }
 
-async function tryRefreshGrant(refreshToken, preferWeb = false) {
-  await refreshCredentials()
-  const attempts = preferWeb
-    ? ['etp_rt_cookie', 'refresh_token']
-    : ['refresh_token', 'etp_rt_cookie']
-
-  let lastStatus = 0
-  let lastBody = ''
-  for (const mode of attempts) {
-    const res = mode === 'etp_rt_cookie'
-      ? await postAuthToken(
-          { device_id: DEVICE_ID, device_type: 'Firefox on Windows', grant_type: 'etp_rt_cookie' },
-          { authorization: WEB_BASIC_AUTH, userAgent: CR_WEB_UA, extraCookies: `etp_rt=${refreshToken}` },
-        )
-      : await postAuthToken(
-          {
-            grant_type: 'refresh_token',
-            refresh_token: refreshToken,
-            scope: 'offline_access',
-            client_id: CLIENT_ID,
-            client_secret: CLIENT_SECRET,
-            device_id: DEVICE_ID,
-            device_name: DEVICE_NAME,
-            device_type: DEVICE_TYPE,
-          },
-          { authorization: BASIC_AUTH },
-        )
-
-    if (res.ok) {
-      const data = await res.json()
-      return { ok: true, data, mode }
+async function refreshWebToken(cfgSnapshot) {
+  if (cfgSnapshot.refreshToken) {
+    const response = await postAuthToken({
+      method: 'POST',
+      headers: {
+        Authorization: WEB_BASIC,
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'User-Agent': WEB_UA,
+      },
+      body: new URLSearchParams({
+        grant_type: 'refresh_token',
+        refresh_token: cfgSnapshot.refreshToken,
+        scope: 'offline_access',
+      }).toString(),
+      signal: AbortSignal.timeout(15_000),
+    })
+    if (response.ok) {
+      const data = await parseJsonResponse(response, '/auth/v1/token')
+      if (!data.access_token) throw new Error('refresh web sin access_token')
+      const tokenExp = Date.now() + (data.expires_in || 300) * 1000
+      updateCfg((cfg) => {
+        cfg.accessToken = data.access_token
+        cfg.refreshToken = data.refresh_token || cfg.refreshToken
+        cfg.tokenExp = tokenExp
+      })
+      runtime.accountToken = data.access_token
+      runtime.accountTokenExp = tokenExp
+      return runtime.accountToken
     }
-    lastStatus = res.status
-    lastBody = await res.text().catch(() => '')
   }
-  return { ok: false, status: lastStatus, body: lastBody }
+  if (!cfgSnapshot.etpRt) throw new Error(`Sin sesión web; usa ${getPrefix()}crlogin nuevamente.`)
+  await loginWithEtpRt(cfgSnapshot.etpRt)
+  return runtime.accountToken
 }
 
 async function refreshAccountToken() {
-  const cfg = loadCfg()
-  const preferWeb = cfg.authGrantMode === 'etp_rt_cookie'
+  if (runtime.accountTokenRefresh) return runtime.accountTokenRefresh
 
-  const candidateTokens = [cfg.refreshToken, readAniDLRefreshToken()]
-    .filter((tok, idx, arr) => typeof tok === 'string' && tok.trim() && arr.indexOf(tok) === idx)
-
-  let hadTransientError = false
-  for (const candidate of candidateTokens) {
-    let attempt = await tryRefreshGrant(candidate, preferWeb)
-    if (!attempt.ok && (attempt.status === 401 || /invalid_client|client_inactive/i.test(attempt.body))) {
-      await refreshCredentials(true)
-      attempt = await tryRefreshGrant(candidate, preferWeb)
-    }
-    if (attempt.ok) {
-      const { data, mode } = attempt
+  runtime.accountTokenRefresh = (async () => {
+    const cfgSnapshot = loadCfg()
+    if (cfgSnapshot.authMode === 'web') return refreshWebToken(cfgSnapshot)
+    if (!cfgSnapshot.refreshToken) throw new Error(`Sin refresh token; usa ${getPrefix()}crlogin nuevamente.`)
+    await preLogin()
+    const response = await postAuthToken({
+      method: 'POST',
+      headers: {
+        Authorization: runtime.basicAuth,
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'User-Agent': runtime.userAgent,
+        'ETP-Anonymous-ID': runtime.anonId,
+        Cookie: runtime.cookies,
+      },
+      body: new URLSearchParams({
+        grant_type: 'refresh_token',
+        refresh_token: cfgSnapshot.refreshToken,
+        scope: 'offline_access',
+        device_id: getDeviceId(),
+        device_type: 'ANDROIDTV',
+      }).toString(),
+      signal: AbortSignal.timeout(15_000),
+    })
+    if (!response.ok) throw new Error(`Refresh HTTP ${response.status}`)
+    const data = await parseJsonResponse(response, '/auth/v1/token')
+    if (!data.access_token) throw new Error('Refresh sin access_token')
+    const tokenExp = Date.now() + (data.expires_in || 300) * 1000
+    updateCfg((cfg) => {
       cfg.accessToken = data.access_token
-      cfg.refreshToken = data.refresh_token || candidate
-      cfg.authGrantMode = mode
-      cfg.tokenExp = Date.now() + (data.expires_in || 300) * 1000
-      cfg.loggedIn = true
-      saveCfg(cfg)
-      _token = data.access_token
-      _tokenExp = cfg.tokenExp
-      console.log(`[CR-Notify] Token de cuenta renovado (${mode}).`)
-      return _token
-    }
-    if (attempt.status === 429 || attempt.status >= 500 || attempt.status === 403) {
-      hadTransientError = true
-    }
-  }
+      cfg.refreshToken = data.refresh_token || cfg.refreshToken
+      cfg.tokenExp = tokenExp
+    })
+    runtime.accountToken = data.access_token
+    runtime.accountTokenExp = tokenExp
+    return runtime.accountToken
+  })().finally(() => { runtime.accountTokenRefresh = null })
 
-  // No borrar la sesión por un 429/5xx/Cloudflare temporal: solo si fue rechazo real de OAuth.
-  if (hadTransientError) {
-    throw Object.assign(new Error('No se pudo renovar el token de cuenta por fallo temporal de Crunchyroll'), { status: 503 })
-  }
-
-  delete cfg.accessToken
-  delete cfg.refreshToken
-  delete cfg.tokenExp
-  delete cfg.authGrantMode
-  cfg.loggedIn = false
-  saveCfg(cfg)
-  _token = null
-  _tokenExp = 0
-  console.log('[CR-Notify] El refresh_token guardado expiró o fue revocado; continuando en modo anónimo (usa .crlogin para vincular otra sesión).')
-  return getAnonToken()
+  return runtime.accountTokenRefresh
 }
 
 async function getToken() {
-  if (_token && Date.now() < _tokenExp - 30_000) return _token
-  if (_tokenPromise) return _tokenPromise
-
-  _tokenPromise = (async () => {
-    const cfg = loadCfg()
-    if (cfg.loggedIn) {
-      if (_token && Date.now() < _tokenExp - 30_000) return _token
-      if (cfg.accessToken && cfg.tokenExp && Date.now() < cfg.tokenExp - 30_000) {
-        _token = cfg.accessToken
-        _tokenExp = cfg.tokenExp
-        return _token
-      }
-      return refreshAccountToken()
-    }
-    return getAnonToken()
-  })().finally(() => {
-    _tokenPromise = null
-  })
-
-  return _tokenPromise
+  const cfg = loadCfg()
+  if (!cfg.loggedIn) return getAnonToken()
+  if (runtime.accountToken && Date.now() < runtime.accountTokenExp - 30_000) return runtime.accountToken
+  if (cfg.accessToken && cfg.tokenExp && Date.now() < cfg.tokenExp - 30_000) {
+    runtime.accountToken = cfg.accessToken
+    runtime.accountTokenExp = cfg.tokenExp
+    return runtime.accountToken
+  }
+  return refreshAccountToken()
 }
 
-function parseRetryAfterMs(res, fallbackMs) {
-  const raw = res.headers?.get?.('retry-after')
+function parseRetryAfterMs(response, fallbackMs) {
+  const raw = response.headers?.get?.('retry-after')
   if (!raw) return fallbackMs
   const seconds = Number(raw)
-  if (Number.isFinite(seconds) && seconds >= 0) return Math.min(30_000, Math.max(500, seconds * 1000))
+  if (Number.isFinite(seconds) && seconds >= 0) return Math.min(10_000, Math.max(500, seconds * 1000))
   const dateMs = Date.parse(raw)
-  if (Number.isFinite(dateMs)) return Math.min(30_000, Math.max(500, dateMs - Date.now()))
+  if (Number.isFinite(dateMs)) return Math.min(10_000, Math.max(500, dateMs - Date.now()))
   return fallbackMs
 }
 
-async function crFetch(path, params = {}, base = CR_BETA, timeoutMs = 20_000) {
-  const url = new URL(`${base}${path}`)
-  Object.entries(params).forEach(([k, v]) => url.searchParams.set(k, v))
-  let lastErr = null
+async function crFetch(endpoint, params = {}, base = CR_BETA, timeoutMs = 20_000) {
+  const url = new URL(`${base}${endpoint}`)
+  for (const [key, value] of Object.entries(params)) url.searchParams.set(key, String(value))
 
+  let lastError = null
   for (let attempt = 0; attempt < 3; attempt++) {
-    // Circuit breaker: si otra petición ya disparó 429, no seguir golpeando la API.
-    const cooldownLeft = _rateLimitUntil - Date.now()
-    if (cooldownLeft > 0) {
-      const err = new Error(`CR API en pausa por rate-limit (${Math.ceil(cooldownLeft / 1000)}s) → ${path}`)
-      err.status = 429
-      throw err
-    }
-
+    const cfg = loadCfg()
+    const isWeb = cfg.loggedIn && cfg.authMode === 'web'
     const token = await getToken()
-    const headers = { 'Authorization': `Bearer ${token}`, 'User-Agent': CR_UA, 'Accept': 'application/json' }
-    if (_cookies) headers['Cookie'] = _cookies
-
-    let res
+    let response
     try {
-      res = await tlsFetch(url.toString(), {
-        headers,
+      response = await tlsFetch(String(url), {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'User-Agent': sessionUA(cfg),
+          Accept: 'application/json',
+          'Cache-Control': 'no-cache, no-store, max-age=0',
+          Pragma: 'no-cache',
+          ...(isWeb ? {} : { Cookie: runtime.cookies }),
+        },
         signal: AbortSignal.timeout(timeoutMs),
       })
-    } catch (err) {
-      lastErr = new Error(`CR API red/timeout → ${path}: ${err.message}`)
-      if (attempt < 2) { await delay(1000 * (attempt + 1)); continue }
-      throw lastErr
+    } catch (error) {
+      lastError = new Error(`CR API red/timeout → ${endpoint}: ${error.message}`)
+      lastError.isNetworkError = true
+      if (attempt < 2) {
+        await delay(1000 * (attempt + 1))
+        continue
+      }
+      throw lastError
     }
 
-    if (res.ok) return res.json()
+    if (response.ok) return parseJsonResponse(response, endpoint)
 
-    if (res.status === 401 && attempt < 2) {
-      invalidateToken(token)
+    if (response.status === 401 && attempt < 2) {
+      if (cfg.loggedIn) {
+        runtime.accountToken = null
+        runtime.accountTokenExp = 0
+        updateCfg((draft) => {
+          if (draft.loggedIn) {
+            delete draft.accessToken
+            delete draft.tokenExp
+          }
+        })
+      } else {
+        runtime.anonToken = null
+        runtime.anonTokenExp = 0
+      }
+      runtime.cookiesExp = 0
       continue
     }
 
-    if (res.status === 403 && attempt === 0) {
-      _cookies = ''
-      _cookiesExp = 0
-      try { await preLogin(true) } catch {}
+    if (response.status === 403 && attempt === 0 && !isWeb) {
+      runtime.cookies = ''
+      runtime.cookiesExp = 0
+      await preLogin(true)
       continue
     }
 
-    if (res.status === 429) {
-      const waitMs = parseRetryAfterMs(res, 15_000)
-      _rateLimitUntil = Math.max(_rateLimitUntil, Date.now() + waitMs)
-      const detail = (await res.text().catch(() => '')).slice(0, 120)
-      const err = new Error(`CR API HTTP 429 → ${path}${detail ? `: ${detail}` : ''}`)
-      err.status = 429
-      err.retryAfterMs = waitMs
-      throw err
-    }
-
-    if (res.status >= 500 && attempt < 2) {
-      await delay(1200 * (attempt + 1))
+    if ((response.status === 429 || response.status >= 500) && attempt < 2) {
+      const waitMs = response.status === 429
+        ? parseRetryAfterMs(response, 1500 * (attempt + 1))
+        : 1200 * (attempt + 1)
+      await delay(waitMs)
       continue
     }
 
-    const detail = (await res.text().catch(() => '')).slice(0, 120)
-    const err = new Error(`CR API HTTP ${res.status} → ${path}${detail ? `: ${detail}` : ''}`)
-    err.status = res.status
+    const detail = (await response.text().catch(() => '')).slice(0, 160)
+    const err = new Error(`CR API HTTP ${response.status} → ${endpoint}${detail ? `: ${detail}` : ''}`)
+    err.status = response.status
     throw err
   }
-  throw lastErr || new Error(`CR API no pudo completar la petición → ${path}`)
+  throw lastError || new Error(`No se pudo completar la petición → ${endpoint}`)
 }
 
 function extractImage(images = {}) {
-  const candidates = Object.values(images)
-    .flat(Infinity)
-    .filter(Boolean)
-    .map(item => {
-      if (typeof item === 'string') return { source: item, width: 0, height: 0 }
-      if (typeof item !== 'object') return null
-      return {
-        source: item.source || item.url || '',
-        width: Number(item.width) || 0,
-        height: Number(item.height) || 0,
-      }
-    })
-    .filter(item => item?.source)
-
-  return candidates
-    .sort((a, b) => (b.width * b.height || b.width) - (a.width * a.height || a.width))[0]?.source || ''
+  const candidates = Object.values(images).flat(Infinity).filter(Boolean).map((item) => {
+    if (typeof item === 'string') return { source: item, size: 0 }
+    if (typeof item !== 'object') return null
+    return { source: item.source || item.url || '', size: (Number(item.width) || 0) * (Number(item.height) || 0) }
+  }).filter((item) => item?.source)
+  return candidates.sort((a, b) => b.size - a.size)[0]?.source || ''
 }
-
-export function upscaleCrImageUrl(url) {
-  const clean = String(url || '').trim()
-  if (!clean || !clean.includes('crunchyroll.com/imgsrv/')) return clean
-  return clean.replace(/\/(\d+)x(\d+)\//, (m, w, h) => {
-    const scale = Math.min(2, 1920 / Math.max(Number(w), Number(h)))
-    if (scale <= 1) return m
-    return `/${Math.round(Number(w) * scale)}x${Math.round(Number(h) * scale)}/`
-  })
-}
-
-function normalizeEpisode(p) {
-  const meta = p.episode_metadata || {}
-  const airRaw = p.premium_available_date || p.availability_starts || p.episode_air_date || ''
-  const airTime = airRaw ? new Date(airRaw).getTime() : 0
-  const epNum = p.episode_number ?? meta.episode_number ?? null
-  const epId = p.id || ''
-  const slug = p.slug_title || meta.slug_title || ''
-
-  let locale = p.audio_locale || meta.audio_locale || ''
-  if (!locale && Array.isArray(meta.audio_locales) && meta.audio_locales.length) {
-    locale = meta.audio_locales[0]
-  }
-  locale = normalizeLocale(locale)
-  if (!locale) locale = localeFromId(epId)
-
-  let seriesName = p.series_title || meta.series_title || ''
-  const seasonTitle = p.season_title || meta.season_title || ''
-  if (seasonTitle && seriesName && !seriesName.includes(seasonTitle) && !seasonTitle.startsWith(seriesName)) {
-    seriesName += ` ${seasonTitle}`
-  }
-  if (!seriesName.trim()) seriesName = p.title || 'Anime Desconocido'
-
-  const subLocales = [...new Set([
-    ...(Array.isArray(p.subtitle_locales) ? p.subtitle_locales : []),
-    ...(Array.isArray(meta.subtitle_locales) ? meta.subtitle_locales : []),
-  ].map(normalizeSubLocale).filter(Boolean))]
-  const seasonNumberRaw = p.season_number ?? meta.season_number ?? null
-  const seasonNumber = seasonNumberRaw === null || seasonNumberRaw === '' ? null : Number(seasonNumberRaw)
-
-  return {
-    id: epId,
-    series: seriesName.trim(),
-    seriesTitleEn: '',
-    seriesId: p.series_id || meta.series_id || '',
-    seasonId: p.season_id || meta.season_id || '',
-    seasonNumber: Number.isFinite(seasonNumber) ? seasonNumber : null,
-    seasonTitle: seasonTitle || '',
-    description: String(p.description || meta.description || '').trim(),
-    subLocales,
-    epTitle: p.title || '',
-    epNum: epNum !== null ? epNum : 'Especial',
-    link: `https://www.crunchyroll.com/watch/${epId}${slug ? `/${slug}` : ''}`,
-    audioLocale: locale,
-    image: upscaleCrImageUrl(extractImage(p.images)),
-    airTime,
-    versions: extractVersions(p, meta),
-  }
-}
-
-const FLAG = {
-  'ja-JP': '🇯🇵', 'en-US': '🇺🇸', 'es-419': '🇲🇽', 'es-LA': '🇲🇽', 'es-ES': '🇪🇸', 'pt-BR': '🇧🇷',
-  'fr-FR': '🇫🇷', 'de-DE': '🇩🇪', 'it-IT': '🇮🇹', 'ru-RU': '🇷🇺', 'ar-SA': '🇸🇦',
-  'hi-IN': '🇮🇳', 'id-ID': '🇮🇩', 'ko-KR': '🇰🇷', 'ms-MY': '🇲🇾', 'th-TH': '🇹🇭',
-  'vi-VN': '🇻🇳', 'yue-HK': '🇭🇰', 'zh-CN': '🇨🇳', 'zh-TW': '🇹🇼', 'en-GB': '🇬🇧',
-}
-const LOCALE_NAME = {
-  'ja-JP': 'Japonés', 'en-US': 'Inglés', 'es-419': 'Español Latino', 'es-LA': 'Español Latino', 'es-ES': 'Castellano',
-  'pt-BR': 'Portugués', 'fr-FR': 'Francés', 'de-DE': 'Alemán', 'it-IT': 'Italiano', 'ru-RU': 'Ruso', 'ar-SA': 'Árabe',
-  'hi-IN': 'Hindi', 'id-ID': 'Indonesio', 'ko-KR': 'Coreano', 'ms-MY': 'Malayo', 'th-TH': 'Tailandés',
-  'vi-VN': 'Vietnamita', 'yue-HK': 'Cantonés', 'zh-CN': 'Chino', 'zh-TW': 'Chino (Taiwán)', 'en-GB': 'Inglés',
-}
-const SUB_LOCALE_NAME = {
-  'ja-JP': 'Japonés', 'en-US': 'Inglés', 'en-GB': 'Inglés', 'es-419': 'Español Latino', 'es-LA': 'Español Latino',
-  'es-ES': 'Español Castellano', 'pt-BR': 'Portugués BR', 'fr-FR': 'Francés', 'de-DE': 'Alemán', 'it-IT': 'Italiano',
-  'ru-RU': 'Ruso', 'ar-SA': 'Árabe', 'hi-IN': 'Hindi', 'id-ID': 'Indonesio', 'ko-KR': 'Coreano', 'ms-MY': 'Malayo',
-  'th-TH': 'Tailandés', 'vi-VN': 'Vietnamita', 'yue-HK': 'Cantonés', 'zh-CN': 'Chino', 'zh-TW': 'Chino TW',
-}
-function normalizeSubLocale(code) {
-  const c = String(code || '').trim().replace(/_/g, '-')
-  if (!c) return ''
-  if (c.toLowerCase() === 'es-la') return 'es-419'
-  const [lang, region] = c.split('-')
-  return region ? `${lang.toLowerCase()}-${region.length === 2 ? region.toUpperCase() : region}` : lang.toLowerCase()
-}
-const ALLOWED_LOCALES = new Set(['ja-JP', 'es-419', 'es-LA', 'es-ES'])
-const IGNORED_LOCALES = new Set(['zh-TW'])
 
 const LOCALE_ALIASES = {
   'es-419': 'es-419', 'es-la': 'es-419', 'es-mx': 'es-419', 'es-latam': 'es-419', 'es-us': 'es-419', 'es-ar': 'es-419', 'es-co': 'es-419', 'es-cl': 'es-419', 'es-pe': 'es-419',
@@ -942,6 +806,7 @@ const LOCALE_ALIASES = {
   ko: 'ko-KR', kokr: 'ko-KR', 'ko-kr': 'ko-KR',
   en: 'en-US', enus: 'en-US', 'en-us': 'en-US', engb: 'en-GB', 'en-gb': 'en-GB',
 }
+
 const LOCALE_LABELS = {
   castilian: 'es-ES', castellano: 'es-ES', 'espanol espana': 'es-ES', 'español españa': 'es-ES', 'spanish spain': 'es-ES',
   'latin spanish': 'es-419', 'latam spanish': 'es-419', 'spanish latin america': 'es-419', 'espanol latino': 'es-419', 'español latino': 'es-419',
@@ -950,9 +815,32 @@ const LOCALE_LABELS = {
   korean: 'ko-KR', coreano: 'ko-KR',
   english: 'en-US', inglés: 'en-US', ingles: 'en-US',
 }
+const IGNORED_LOCALES = new Set(['zh-TW'])
+const TRACKED_SUBTITLE_LOCALES = new Set(['es-419', 'es-ES'])
+const SPANISH_AUDIO_LOCALES = new Set(['es-419', 'es-ES'])
+
+function getAllowedAudioLocales() {
+  const extraAudio = String(process.env.CR_EXTRA_AUDIO ?? 'zh-CN,ko-KR').split(',').map((x) => x.trim()).filter(Boolean)
+  return new Set(['ja-JP', 'es-419', 'es-ES', ...extraAudio.map(normalizeLocale)].filter((locale) => locale && !IGNORED_LOCALES.has(locale)))
+}
+
+function getConfiguredPages() {
+  return Math.min(MAX_CR_PAGES, Math.max(1, Math.floor(envNum('CR_PAGES', DEFAULT_CR_PAGES, 1))))
+}
+
+function getConfiguredNormalPages() {
+  const deepPages = getConfiguredPages()
+  return Math.min(deepPages, Math.max(1, Math.floor(envNum('CR_NORMAL_PAGES', DEFAULT_CR_NORMAL_PAGES, 1))))
+}
+
+function isTrackedSubtitleLocale(locale) {
+  return TRACKED_SUBTITLE_LOCALES.has(locale) || locale === 'en' || locale.startsWith('en-')
+}
+
 function localeKey(value) {
   return String(value).trim().replace(/_/g, '-').replace(/[()]/g, '').replace(/\s+/g, ' ').toLowerCase()
 }
+
 function normalizeLocale(code) {
   if (typeof code !== 'string') return ''
   const raw = code.trim().replace(/_/g, '-')
@@ -963,11 +851,7 @@ function normalizeLocale(code) {
   const [lang, region] = raw.split('-')
   return region ? `${lang.toLowerCase()}-${region.length === 2 ? region.toUpperCase() : region}` : lang.toLowerCase()
 }
-const KNOWN_LOCALES = new Set([
-  'ja-JP', 'en-US', 'en-GB', 'es-419', 'es-LA', 'es-ES', 'pt-BR', 'fr-FR',
-  'de-DE', 'it-IT', 'ru-RU', 'ar-SA', 'hi-IN', 'id-ID', 'ko-KR', 'ms-MY',
-  'th-TH', 'vi-VN', 'yue-HK', 'zh-CN', 'zh-TW',
-])
+
 function localeFromId(id) {
   const compact = String(id || '').toUpperCase().replace(/[^A-Z0-9]/g, '')
   const suffixAliases = {
@@ -979,9 +863,9 @@ function localeFromId(id) {
   }
   const match = /^[A-Z]{2}\d+([A-Z]{2})([A-Z]{2}|\d{3})$/.exec(compact)
   if (!match) return ''
-  const candidate = normalizeLocale(`${match[1]}-${match[2]}`)
-  return KNOWN_LOCALES.has(candidate) ? candidate : ''
+  return normalizeLocale(`${match[1]}-${match[2]}`)
 }
+
 function extractVersions(item, meta) {
   const raw = [
     ...(Array.isArray(item?.versions) ? item.versions : []),
@@ -1002,565 +886,328 @@ function extractVersions(item, meta) {
   return [...byGuid.values()]
 }
 
-function formatCaption(ep, notification = null) {
-  const audioFlag = FLAG[ep.audioLocale] || '🌐'
-  const localeName = LOCALE_NAME[ep.audioLocale] || ep.audioLocale || 'Desconocido'
-  const epLine = ep.epTitle ? `Episodio ${ep.epNum} - ${ep.epTitle}` : `Episodio ${ep.epNum}`
-  const lines = ['🆕 *New Episode*', '']
-  if (notification?.type === 'tracks') {
-    const changes = []
-    if (notification.addedAudioLocale) {
-      changes.push(`🔮 Audio: ${LOCALE_NAME[notification.addedAudioLocale] || notification.addedAudioLocale} ${FLAG[notification.addedAudioLocale] || '🌐'}`)
-    }
-    if (notification.addedSubLocales?.length) {
-      changes.push(`📄 Subtítulos: ${notification.addedSubLocales.map(c => `${SUB_LOCALE_NAME[c] || LOCALE_NAME[c] || c} ${FLAG[c] || '🌐'}`).join(', ')}`)
-    }
-    if (changes.length) lines.push('*🆕 Nuevas pistas disponibles*', ...changes, '')
+function detectAudioLocale(item, meta, id, versions = [], allowed = getAllowedAudioLocales()) {
+  const supported = new Set([...allowed, ...IGNORED_LOCALES])
+  const fromId = localeFromId(id)
+  if (supported.has(fromId)) return fromId
+
+  const directValues = [
+    item?.audio_locale, item?.audioLocale, item?.audio_language, item?.audioLanguage,
+    meta.audio_locale, meta.audioLocale, meta.audio_language, meta.audioLanguage,
+  ]
+  for (const value of directValues) {
+    const direct = normalizeLocale(value)
+    if (direct) return direct
   }
-  lines.push(`📺 *${ep.series}*`)
-  if (ep.seriesTitleEn && ep.seriesTitleEn.trim() && ep.seriesTitleEn.trim() !== ep.series.trim()) {
-    lines.push(`📺 *${ep.seriesTitleEn.trim()}*`)
+
+  if (id && versions.length) {
+    const matchedVersion = versions.find((ver) => ver.guid === id)
+    if (matchedVersion?.audioLocale) return matchedVersion.audioLocale
   }
-  lines.push('')
-  if (ep.seasonNumber !== null && ep.seasonNumber !== undefined) lines.push(`📂 *Temporada: ${ep.seasonNumber}*`)
-  lines.push(`🎬 *${epLine}*`, '')
-  if (ep.seriesId) lines.push(`*📂 Serie_ID:* \`${ep.seriesId}\``)
-  if (ep.seasonId) lines.push(`*📂 Season_ID:* \`${ep.seasonId}\``)
-  if (ep.id) lines.push(`*📂 Episode_ID:* \`${ep.id}\``)
-  if (ep.seriesId || ep.seasonId || ep.id) lines.push('')
-  lines.push(`*🔮 Audio:* ${localeName} ${audioFlag}`)
-  const audioSub = ep.audioLocale === 'es-LA' ? 'es-419' : ep.audioLocale
-  const matchingSub = audioSub ? (ep.subLocales || []).find(c => c === audioSub) : null
-  const subLabels = matchingSub
-    ? [`${SUB_LOCALE_NAME[matchingSub] || LOCALE_NAME[matchingSub] || matchingSub} ${FLAG[matchingSub] || '🌐'}`]
-    : (ep.subLocales || [])
-        .map(code => `${SUB_LOCALE_NAME[code] || LOCALE_NAME[code] || code} ${FLAG[code] || '🌐'}`)
-  if (subLabels.length) {
-    lines.push('*📄 Subtítulos:*', `> ${subLabels.join(', ')}`, '')
+
+  if (fromId) return fromId
+
+  const lists = [item?.audio_locales, item?.audioLocales, meta.audio_locales, meta.audioLocales, meta.audio_languages, meta.audioLanguages]
+  const list = lists.find((value) => Array.isArray(value) && value.length) || []
+  const normalizedList = [...new Set(list.map(normalizeLocale).filter(Boolean))]
+  if (normalizedList.length === 1) return normalizedList[0]
+  if (normalizedList.length > 1) {
+    const supportedFromList = normalizedList.filter((locale) => supported.has(locale))
+    if (supportedFromList.length === 1) return supportedFromList[0]
+    // Si ninguno de los idiomas en la lista está permitido, devuelve uno para descartarlo
+    // en lugar de dejarlo pasar como idioma vacío.
+    if (supportedFromList.length === 0) return normalizedList[0]
   }
-  if (ep.description) lines.push(`💬 ${ep.description}`, '')
-  lines.push(`📰 ${ep.link}`)
-  return lines.join('\n')
+  return ''
 }
 
-function getPageCount() {
-  const pages = Number(process.env.CR_PAGES ?? 1)
-  return Number.isFinite(pages) && pages > 0 ? Math.floor(pages) : 1
+function cleanSeasonLabel(season) {
+  return String(season || '')
+    .replace(/\s*\([^)]*\b(?:dub|dubbed|doblaje|doblado)\b[^)]*\)/giu, '')
+    .replace(/\s+/g, ' ')
+    .trim()
 }
 
-const DEEP_SCAN_INTERVAL_MS = 10 * 60_000
-const DEEP_SCAN_PAGES = Math.max(4, envNum('CR_DEEP_SCAN_PAGES', 4, 1))
-
-// --- Títulos en Romaji (MAL → AniList → Kitsu) ---
-const TITLE_CACHE_PATH = join(TMP_DIR, 'titles-cache.json')
-const TITLE_CACHE_TTL_MS = 30 * 24 * 60 * 60_000
-const TITLE_CACHE_NO_MATCH_TTL_MS = 6 * 60 * 60_000
-const TITLE_CACHE_MAX_ENTRIES = 1000
-let _titleCache = null
-let _titleLastCall = 0
-const _titleInFlight = new Map()
-
-function loadTitleCache() {
-  if (_titleCache) return _titleCache
-  try { _titleCache = JSON.parse(readFileSync(TITLE_CACHE_PATH, 'utf-8')) } catch { _titleCache = {} }
-  if (!_titleCache || typeof _titleCache !== 'object') _titleCache = {}
-  return _titleCache
-}
-function saveTitleCache() {
-  try {
-    const entries = Object.entries(_titleCache)
-      .sort((a, b) => (a[1]?.savedAt || 0) - (b[1]?.savedAt || 0))
-      .slice(-TITLE_CACHE_MAX_ENTRIES)
-    _titleCache = Object.fromEntries(entries)
-    writeJsonAtomic(TITLE_CACHE_PATH, _titleCache)
-  } catch {}
-}
-function normalizeTitleKey(s) {
-  return String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
-    .replace(/[^a-z0-9]+/g, ' ')
-    .replace(/\b(season|temporada)\s*\d+\b/g, ' ')
-    .replace(/\s+/g, ' ').trim()
-}
-function titleSimilarity(a, b) {
-  const ta = new Set(normalizeTitleKey(a).split(' ').filter(Boolean))
-  const tb = new Set(normalizeTitleKey(b).split(' ').filter(Boolean))
-  if (!ta.size || !tb.size) return 0
-  let overlap = 0
-  for (const t of ta) if (tb.has(t)) overlap++
-  return (2 * overlap) / (ta.size + tb.size)
-}
-const ROMAN_NUMERAL_VALUES = { I: 1, V: 5, X: 10, L: 50, C: 100, D: 500, M: 1000 }
-function romanToInt(roman) {
-  const s = String(roman || '').toUpperCase()
-  if (!/^[IVXLCDM]+$/.test(s)) return null
-  let total = 0, prev = 0
-  for (let i = s.length - 1; i >= 0; i--) {
-    const v = ROMAN_NUMERAL_VALUES[s[i]]
-    if (v < prev) total -= v
-    else { total += v; prev = v }
-  }
-  return total > 0 ? total : null
-}
-function seasonFromRoman(s) {
-  const str = String(s || '')
-  const m = str.match(/\bseason\s+([ivxlcdm]+)\b/i) || str.match(/\b([ivxlcdm]+)\s+season\b/i) || str.match(/\b([ivxlcdm]+)$/i)
-  if (!m) return null
-  const n = romanToInt(m[1])
-  return n !== null && n > 1 ? n : null
-}
-function seasonOfTitle(s) {
-  const m = String(s || '').match(/\b(?:season|temporada)\s*(\d+)\b|(\d+)(?:st|nd|rd|th)\s+season\b|\bs\s*(\d+)\b/i)
-  if (m) {
-    const n = Number(m[1] || m[2] || m[3])
-    if (Number.isFinite(n) && n > 0) return n
-  }
-  return seasonFromRoman(s)
+function buildSeriesName(rawSeries, rawSeason) {
+  const base = String(rawSeries || '').trim()
+  const season = cleanSeasonLabel(rawSeason)
+  if (!base) return season || 'Anime desconocido'
+  if (!season) return base
+  const baseLower = base.toLowerCase()
+  const seasonLower = season.toLowerCase()
+  if (baseLower === seasonLower || baseLower.includes(seasonLower)) return base
+  if (seasonLower.startsWith(baseLower)) return season
+  return `${base} ${season}`
 }
 
-// Espaciado entre inicios de consultas de títulos (150 ms por defecto,
-// ajustable con CR_TITLE_PACE_MS), serializado con una cadena de promesas
-// para que varios trabajadores concurrentes no arranquen a la vez. Kitsu no
-// publica un límite explícito (uso justo); 150 ms sigue siendo conservador.
-let _titlePace = Promise.resolve()
-async function paceTitleCall() {
-  const prev = _titlePace
-  let release
-  _titlePace = new Promise(r => { release = r })
-  await prev
-  const wait = TITLE_PACE_MS - (Date.now() - _titleLastCall)
-  if (wait > 0) await delay(wait)
-  _titleLastCall = Date.now()
-  release()
-}
-function cleanTitleQuery(seriesName) {
-  return String(seriesName).replace(/\s*\b(season|temporada)\s*\d+\b.*$/i, '').trim() || seriesName
+function parseEpisodeNumber(item, meta) {
+  const numeric = item?.episode_number ?? meta.episode_number
+  if (numeric !== undefined && numeric !== null && numeric !== '') return numeric
+  const label = String(item?.episode ?? meta.episode ?? '').trim()
+  return label || 'Especial'
 }
 
-function pickBestTitleCandidate(list, seriesName, wantedSeason, getCandidates) {
-  let best = null, bestScore = -Infinity, bestDice = 0
-  for (const item of list) {
-    const candidates = getCandidates(item)
-    const dice = Math.max(0, ...candidates.map(c => titleSimilarity(seriesName, c || '')))
-    let score = dice
-    if (wantedSeason !== null) {
-      const candSeason = candidates.map(seasonOfTitle).find(n => n !== null) ?? null
-      if (candSeason === wantedSeason) score += 0.35
-      else if (candSeason !== null) score -= 0.5
-    }
-    if (score > bestScore) { bestScore = score; bestDice = dice; best = item }
-  }
-  return best && bestDice >= 0.34 ? best : null
-}
-
-async function getAnilistTitle(seriesName, seasonHint = null) {
-  const query = cleanTitleQuery(seriesName)
-  const wantedSeason = seasonOfTitle(seriesName) ?? (Number(seasonHint) > 0 ? Number(seasonHint) : null)
-  const res = await fetch('https://graphql.anilist.co', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'User-Agent': CR_WEB_UA },
-    body: JSON.stringify({
-      query: 'query ($search: String) { Page(perPage: 5) { media(search: $search, type: ANIME) { title { romaji english native } synonyms coverImage { large extraLarge } } } }',
-      variables: { search: query },
-    }),
-    signal: AbortSignal.timeout(15_000),
-  })
-  if (!res.ok) throw new Error(`AniList HTTP ${res.status}`)
-  const json = await res.json()
-  const list = Array.isArray(json?.data?.Page?.media) ? json.data.Page.media : []
-  const best = pickBestTitleCandidate(list, seriesName, wantedSeason, (item) => {
-    const t = item?.title || {}
-    return [t.romaji, t.english, t.native, ...(Array.isArray(item?.synonyms) ? item.synonyms : [])]
-  })
-  if (!best) return null
-  const t = best.title || {}
-  return {
-    romaji: String(t.romaji || '').trim() || null,
-    english: String(t.english || '').trim() || null,
-    cover: String(best.coverImage?.extraLarge || best.coverImage?.large || '').trim() || null,
-  }
-}
-
-const MAL_CLIENT_ID_PATH = join(TMP_DIR, 'mal-client-id.txt')
-let _malClientId = undefined
-function getMalClientId() {
-  if (typeof globalThis.__crMalClientId === 'string') return globalThis.__crMalClientId.trim() || null
-  if (_malClientId !== undefined) return _malClientId
-  try { _malClientId = readFileSync(MAL_CLIENT_ID_PATH, 'utf-8').trim() || null }
-  catch { _malClientId = null }
-  return _malClientId
-}
-// MAL sugiere no pasar de ~1 petición/s: su propio espaciado (250 ms por
-// defecto, ajustable con CR_MAL_PACE_MS), aparte del de AniList/Kitsu.
-let _malPace = Promise.resolve()
-let _malLastCall = 0
-async function paceMalCall() {
-  const prev = _malPace
-  let release
-  _malPace = new Promise(r => { release = r })
-  await prev
-  const wait = MAL_PACE_MS - (Date.now() - _malLastCall)
-  if (wait > 0) await delay(wait)
-  _malLastCall = Date.now()
-  release()
-}
-
-async function getMalOfficialTitle(seriesName, seasonHint = null) {
-  const clientId = getMalClientId()
-  if (!clientId) return null
-  const query = cleanTitleQuery(seriesName)
-  const wantedSeason = seasonOfTitle(seriesName) ?? (Number(seasonHint) > 0 ? Number(seasonHint) : null)
-  const res = await fetch(`https://api.myanimelist.net/v2/anime?q=${encodeURIComponent(query)}&limit=5&fields=title,alternative_titles,main_picture`, {
-    headers: { Accept: 'application/json', 'X-MAL-CLIENT-ID': clientId, 'User-Agent': CR_WEB_UA },
-    signal: AbortSignal.timeout(15_000),
-  })
-  if (!res.ok) throw new Error(`MAL HTTP ${res.status}`)
-  const json = await res.json()
-  const list = (Array.isArray(json?.data) ? json.data : []).map(d => d?.node).filter(Boolean)
-  const best = pickBestTitleCandidate(list, seriesName, wantedSeason, (item) => {
-    const alt = item?.alternative_titles || {}
-    return [item?.title, alt.en, ...(Array.isArray(alt.synonyms) ? alt.synonyms : []), alt.ja]
-  })
-  if (!best) return null
-  const alt = best.alternative_titles || {}
-  const pic = best.main_picture || {}
-  return {
-    romaji: String(best.title || '').trim() || null,
-    english: String(alt.en || '').trim() || null,
-    cover: String(pic.large || pic.medium || '').trim() || null,
-  }
-}
-
-async function getKitsuTitle(seriesName, seasonHint = null) {
-  const query = cleanTitleQuery(seriesName)
-  const wantedSeason = seasonOfTitle(seriesName) ?? (Number(seasonHint) > 0 ? Number(seasonHint) : null)
-  const res = await fetch(`https://kitsu.app/api/edge/anime?filter%5Btext%5D=${encodeURIComponent(query)}&page%5Blimit%5D=5`, {
-    headers: { Accept: 'application/vnd.api+json', 'User-Agent': CR_WEB_UA },
-    signal: AbortSignal.timeout(15_000),
-  })
-  if (!res.ok) throw new Error(`Kitsu HTTP ${res.status}`)
-  const json = await res.json()
-  const list = Array.isArray(json?.data) ? json.data : []
-  const best = pickBestTitleCandidate(list, seriesName, wantedSeason, (item) => {
-    const attrs = item?.attributes || {}
-    const titles = attrs.titles || {}
-    return [titles.en_jp, attrs.canonicalTitle, titles.en, titles.ja_jp]
-  })
-  if (!best) return null
-  const attrs = best.attributes || {}
-  const titles = attrs.titles || {}
-  const poster = attrs.posterImage || {}
-  return {
-    romaji: String(titles.en_jp || attrs.canonicalTitle || '').trim() || null,
-    english: String(titles.en || '').trim() || null,
-    cover: String(poster.original || poster.large || '').trim() || null,
-  }
-}
-
-async function getSeriesTitle(seriesName, seasonNumber = null) {
-  const baseKey = normalizeTitleKey(seriesName)
-  if (!baseKey) return null
-  const seasonHint = Number(seasonNumber) > 0 ? Number(seasonNumber) : null
-  const key = baseKey + (seasonHint && seasonHint > 1 ? `::s${seasonHint}` : '')
-  const cache = loadTitleCache()
-  const hit = cache[key]
-  const hasCover = (e) => e && 'cover' in e
-  const isLargeFieldCover = (e) => typeof e?.cover === 'string' && e.cover.includes('/cover/medium/')
-  if (hit && hasCover(hit) && !isLargeFieldCover(hit)) {
-    const ttl = hit.romaji ? TITLE_CACHE_TTL_MS : TITLE_CACHE_NO_MATCH_TTL_MS
-    if (Date.now() - (hit.savedAt || 0) < ttl) return hit
-  }
-  for (const entry of Object.values(cache)) {
-    if (entry?.romaji && hasCover(entry) && !isLargeFieldCover(entry) && normalizeTitleKey(entry.romaji) === baseKey) return entry
-  }
-  if (_titleInFlight.has(key)) return _titleInFlight.get(key)
-  const task = (async () => {
-    let result = null
-    let errored = false
-    // Solo esperar el espaciado de MAL si realmente hay Client ID configurado.
-    if (getMalClientId()) {
-      try {
-        await paceMalCall()
-        result = await getMalOfficialTitle(seriesName, seasonHint)
-      } catch (err) {
-        errored = true
-        console.warn(`[CR-Notify] MAL no disponible para "${seriesName}": ${err.message}`)
-      }
-    }
-    if (!result?.romaji) {
-      try {
-        await paceTitleCall()
-        result = await getAnilistTitle(seriesName, seasonHint)
-      } catch (err) {
-        errored = true
-        console.warn(`[CR-Notify] AniList no disponible para "${seriesName}": ${err.message}`)
-      }
-    }
-    if (!result?.romaji) {
-      try {
-        await paceTitleCall()
-        result = await getKitsuTitle(seriesName, seasonHint)
-      } catch (err) {
-        errored = true
-        console.warn(`[CR-Notify] Kitsu no disponible para "${seriesName}": ${err.message}`)
-      }
-    }
-    if (!result?.romaji && errored) return null
-    const entry = { romaji: result?.romaji || null, english: result?.english || null, cover: result?.cover || null, savedAt: Date.now() }
-    cache[key] = entry
-    saveTitleCache()
-    return entry
-  })().finally(() => { _titleInFlight.delete(key) })
-  _titleInFlight.set(key, task)
-  return task
-}
-
-async function enrichWithSeriesTitles(episodes) {
-  let next = 0
-  const workers = Array.from({ length: Math.min(4, episodes.length) }, async () => {
-    while (next < episodes.length) {
-      const ep = episodes[next++]
-      try {
-        const t = await getSeriesTitle(ep.series, ep.seasonNumber)
-        if (t?.romaji && t.romaji !== ep.series) ep.series = t.romaji
-        if (t?.english && t.english !== ep.series) ep.seriesTitleEn = t.english
-        if (t?.cover) ep.coverImage = t.cover
-      } catch {}
-    }
-  })
-  await Promise.all(workers)
-}
-
-// Un error HTTP reintentable (Cloudflare 403, 429, 5xx...) o de red en el
-// browse de www permite caer a beta-api. Igual que Rem (browsePage).
-const BROWSE_RETRYABLE_HTTP = /CR API HTTP (?:400|403|404|405|429|5\d\d)/
-function isBrowseRetryable(err) {
-  const msg = err?.message || ''
-  if (BROWSE_RETRYABLE_HTTP.test(msg)) return true
-  if (/sin data\/items/.test(msg)) return true
-  return /red\/timeout|network|econn|etimedout|socket hang up|fetch failed/i.test(msg)
-}
-
-async function fetchBrowsePage(locale, pageIndex, pageSize = 100) {
-  const baseParams = {
-    start: String(pageIndex * pageSize),
-    sort_by: 'newly_added',
-    type: 'episode',
-    locale,
-  }
-  // www primero (como Rem): su browse incluye episodios que beta-api no
-  // devuelve (p. ej. Gensou Suikoden T1 Ep 10, GE00393484JAJP, visto en el
-  // `crlist de Rem y ausente en beta-api). Si www falla, caer a beta-api.
-  for (const base of [CR_BASE, CR_BETA]) {
-    const params = base === CR_BASE
-      ? { ...baseParams, n: String(pageSize) }
-      : { ...baseParams, count: String(pageSize) }
-    try {
-      const json = await crFetch('/content/v2/discover/browse', params, base, BROWSE_TIMEOUT_MS)
-      const data = Array.isArray(json?.data) ? json.data : Array.isArray(json?.items) ? json.items : null
-      if (!data) throw new Error(`Página ${pageIndex + 1} de browse (${locale}) sin data/items.`)
-      return data
-    } catch (err) {
-      if (base === CR_BASE && isBrowseRetryable(err)) {
-        console.warn(`[CR-Notify] Browse www (${locale}) falló, probando beta-api: ${err.message}`)
-        continue
-      }
-      throw err
-    }
-  }
-  throw new Error(`Página ${pageIndex + 1} de browse (${locale}) sin data/items.`)
-}
-
-/**
- * Paginación adaptativa:
- * - Lee al menos `minPages` páginas.
- * - Si hay `seenSet` y la última página leída NO contiene ningún episodio ya visto
- *   (por ejemplo, una avalancha de doblajes desplazó los estrenos fuera de la página 1),
- *   avanza automáticamente hasta encontrar solapamiento con `seenSet` o alcanzar `maxPages`.
- * - Pide `es-419` y `en-US` por página (concurrencia máx. 2, en vez de 8 de golpe)
- *   y tolera fallos puntuales de `en-US` siempre que `es-419` responda bien.
- */
-async function fetchBrowseEpisodes(minPages = getPageCount(), { maxPages = minPages, seenSet = null } = {}) {
-  const pageSize = 100
-  const esRows = []
-  const enRows = []
-  let pagesFetched = 0
-
-  // Páginas en PARALELO (antes eran secuenciales: cada página costaba su
-  // ida y vuelta + una pausa de 200-250 ms). Ahora se piden todas a la vez y
-  // el orden se conserva al re-insertar cada lote en su posición de página.
-  const results = await Promise.allSettled(
-    Array.from({ length: maxPages }, (_, page) => Promise.allSettled([
-      fetchBrowsePage('es-419', page, pageSize),
-      BROWSE_EN_ENABLED ? fetchBrowsePage('en-US', page, pageSize) : null,
-    ].filter(Boolean))))
-
-  let stopAfter = maxPages
-  for (let page = 0; page < maxPages; page++) {
-    const bundle = results[page]
-    if (bundle.status !== 'fulfilled') {
-      if (page >= minPages && esRows.length > 0) {
-        console.warn(`[CR-Notify] Expansión adaptativa detenida en página ${page + 1}: ${bundle.reason?.message || bundle.reason}`)
-        stopAfter = page + 1
-        break
-      }
-      if (page >= minPages) { stopAfter = page + 1; break }
-      throw bundle.reason
-    }
-    const pairs = bundle.value
-    const esRes = pairs[0]
-    const enRes = BROWSE_EN_ENABLED ? pairs[1] : null
-
-    if (esRes.status !== 'fulfilled') {
-      if (page >= minPages && esRows.length > 0) {
-        console.warn(`[CR-Notify] Expansión adaptativa detenida en página ${page + 1}: ${esRes.reason?.message || esRes.reason}`)
-        stopAfter = page + 1
-        break
-      }
-      throw esRes.reason
-    }
-
-    const pageEsRows = esRes.value
-    esRows.splice(page * pageSize, 0, ...pageEsRows) // orden por página
-    pagesFetched++
-
-    if (enRes) {
-      if (enRes.status === 'fulfilled') {
-        enRows.push(...enRes.value)
-      } else {
-        console.warn(`[CR-Notify] Browse en-US pág. ${page + 1} falló (${enRes.reason?.message || enRes.reason}); continuando con es-419.`)
-      }
-    }
-
-    // Si la página vino incompleta, no hay más páginas detrás.
-    if (pageEsRows.length < pageSize) {
-      stopAfter = Math.min(stopAfter, page + 1)
+function normalizeEpisode(item, allowed = getAllowedAudioLocales()) {
+  const meta = item?.episode_metadata || {}
+  const epNum = parseEpisodeNumber(item, meta)
+  const season = item?.season_title || meta.season_title || ''
+  const rawSeries = item?.series_title || meta.series_title || item?.title || ''
+  const series = buildSeriesName(rawSeries, season)
+  const id = typeof item?.id === 'string' ? item.id.trim() : ''
+  const versions = extractVersions(item, meta)
+  const locale = detectAudioLocale(item, meta, id, versions, allowed)
+  const slug = item?.slug_title || meta.slug_title || ''
+  const dateCandidates = [
+    meta.episode_air_date,
+    item?.episode_air_date,
+    meta.upload_date,
+    item?.upload_date,
+    meta.premium_available_date,
+    item?.premium_available_date,
+    meta.availability_starts,
+    item?.availability_starts,
+  ]
+  let airTime = 0
+  for (const candidate of dateCandidates) {
+    const parsed = Date.parse(candidate || '')
+    if (Number.isFinite(parsed) && parsed > 0) {
+      airTime = parsed
       break
     }
-
-    // Al cumplir minPages, parar si ya tocamos algún episodio conocido en seenSet.
-    if (page + 1 >= minPages) {
-      if (!seenSet || seenSet.size === 0) break
-      const touchedSeen = pageEsRows.some(row => row?.id && seenSet.has(row.id))
-      if (touchedSeen) { stopAfter = Math.min(stopAfter, page + 1); break }
-    }
   }
-
-  _stats.lastPagesFetched = pagesFetched
-
-  const esIds = new Set(esRows.map(row => row?.id).filter(Boolean))
-  const allRows = [...esRows, ...enRows.filter(row => row?.id && !esIds.has(row.id))]
-
-  let discardedByLocale = 0
-  const episodes = [...new Map(allRows.map(normalizeEpisode)
-    .filter(i => {
-      if (!i.id || !i.series) return false
-      if (!ALLOWED_LOCALES.has(i.audioLocale)) {
-        discardedByLocale++
-        if (DEBUG_LOCALE) console.warn('[CR-Notify] Descartado por locale:', i.id, i.series, i.audioLocale || '(vacío)')
-        return false
-      }
-      return true
-    })
-    .map(i => [i.id, i])).values()]
-
-  if (DEBUG_LOCALE && discardedByLocale > 0) {
-    console.log(`[CR-Notify] ${discardedByLocale} fila(s) descartada(s) por idioma no permitido.`)
-  }
-
-  const enTitles = new Map()
-  for (const row of enRows) {
-    const title = String(row?.series_title || row?.episode_metadata?.series_title || '').trim()
-    if (row?.id && title) enTitles.set(row.id, title)
-  }
-  for (const ep of episodes) {
-    const en = enTitles.get(ep.id)
-    if (en && en !== ep.series) ep.seriesTitleEn = en
-  }
-
-  return episodes
-}
-
-// --- Estado de pistas por episodio ---
-function loadTrackState() {
-  try {
-    const state = JSON.parse(readFileSync(TRACKS_PATH, 'utf-8'))
-    if (!state || typeof state !== 'object' || Array.isArray(state)) return {}
-    return Object.fromEntries(Object.entries(state).filter(([, v]) => v && typeof v === 'object' && !Array.isArray(v)))
-  } catch { return {} }
-}
-function saveTrackState(state) {
-  try { writeJsonAtomic(TRACKS_PATH, Object.fromEntries(Object.entries(state).slice(-MAX_TRACKS))) } catch {}
-}
-function rememberEpisodeTracks(state, episode) {
-  const previous = state[episode.id] || {}
-  const audioLocales = [...new Set([
-    ...(Array.isArray(previous.audioLocales) ? previous.audioLocales : []),
-    ...(previous.audioLocale ? [previous.audioLocale] : []),
-    ...(episode.audioLocale ? [episode.audioLocale] : []),
-  ])]
-  const subLocales = [...new Set([...(Array.isArray(previous.subLocales) ? previous.subLocales : []), ...(episode.subLocales || [])])]
-  const versionGuids = [...new Set([
-    ...(Array.isArray(previous.versionGuids) ? previous.versionGuids : []),
-    ...((Array.isArray(episode.versions) ? episode.versions : []).map(v => v?.guid).filter(Boolean)),
-  ])]
-  delete state[episode.id]
-  state[episode.id] = {
-    audioLocale: episode.audioLocale || previous.audioLocale || '',
-    audioLocales,
-    subLocales,
-    versionGuids,
+  return {
+    id,
+    series: series.trim(),
+    epTitle: item?.title || '',
+    epNum,
+    audioLocale: locale,
+    subLocales: [...new Set([...(Array.isArray(item?.subtitle_locales) ? item.subtitle_locales : []), ...(Array.isArray(meta.subtitle_locales) ? meta.subtitle_locales : [])]
+      .map(normalizeLocale)
+      .filter((code) => code && !IGNORED_LOCALES.has(code) && isTrackedSubtitleLocale(code)))],
+    versions,
+    image: extractImage(item?.images),
+    airTime,
+    slug,
+    link: `https://www.crunchyroll.com/watch/${id}${slug ? `/${slug}` : ''}`,
   }
 }
-function getKnownAudioLocales(previous) {
-  return new Set([
-    ...(Array.isArray(previous?.audioLocales) ? previous.audioLocales : []),
-    ...(previous?.audioLocale ? [previous.audioLocale] : []),
-  ])
-}
-function backfillTrackField(state, episodeId, patch) {
-  const previous = state[episodeId] || {}
-  delete state[episodeId]
-  state[episodeId] = {
-    audioLocale: previous.audioLocale || '',
-    audioLocales: Array.isArray(previous.audioLocales)
-      ? previous.audioLocales
-      : (previous.audioLocale ? [previous.audioLocale] : []),
-    subLocales: Array.isArray(previous.subLocales) ? previous.subLocales : [],
-    ...(Array.isArray(previous.versionGuids) ? { versionGuids: previous.versionGuids } : {}),
-    ...patch,
+
+function mergeEpisodes(existing, incoming) {
+  const versionsByGuid = new Map()
+  for (const ver of [...(existing.versions || []), ...(incoming.versions || [])]) {
+    if (ver?.guid && !versionsByGuid.has(ver.guid)) versionsByGuid.set(ver.guid, ver)
+  }
+  return {
+    ...existing,
+    audioLocale: existing.audioLocale || incoming.audioLocale,
+    subLocales: [...new Set([...(existing.subLocales || []), ...(incoming.subLocales || [])])],
+    versions: [...versionsByGuid.values()],
+    image: existing.image || incoming.image,
+    airTime: existing.airTime || incoming.airTime,
   }
 }
-const SPANISH_AUDIO_LOCALES = new Set(['es-419', 'es-ES'])
+
 function buildVersionEpisode(parent, version) {
-  const slugMatch = String(parent.link || '').match(/\/watch\/[^/]+\/(.+)$/)
-  const slug = slugMatch ? slugMatch[1] : ''
+  const slug = parent.slug || ''
   return {
     ...parent,
     id: version.guid,
     audioLocale: version.audioLocale,
+    subLocales: SPANISH_AUDIO_LOCALES.has(version.audioLocale) ? [] : [...(parent.subLocales || [])],
     versions: [{ guid: version.guid, audioLocale: version.audioLocale, original: Boolean(version.original) }],
     link: `https://www.crunchyroll.com/watch/${version.guid}${slug ? `/${slug}` : ''}`,
   }
 }
+
+function hasPendingTrackOrVersionChange(episode, trackState, seenSet, allowed) {
+  if (!trackState) return false
+  const previous = trackState[episode.id]
+  if (!previous) return false
+
+  const knownAudio = getKnownAudioLocales(previous)
+  if (episode.audioLocale && !knownAudio.has(episode.audioLocale)) return true
+
+  if (!SPANISH_AUDIO_LOCALES.has(episode.audioLocale)) {
+    const previousSubs = new Set(Array.isArray(previous.subLocales) ? previous.subLocales : [])
+    if ((episode.subLocales || []).some((locale) => !previousSubs.has(locale))) return true
+  }
+
+  if (Array.isArray(previous.versionGuids) && Array.isArray(episode.versions)) {
+    const previousVersions = new Set(previous.versionGuids)
+    for (const ver of episode.versions) {
+      if (ver.guid && ver.guid !== episode.id && ver.audioLocale && allowed.has(ver.audioLocale)) {
+        if (!previousVersions.has(ver.guid) && (!seenSet || !seenSet.has(ver.guid))) return true
+      }
+    }
+  }
+  return false
+}
+
+async function fetchBrowseEpisodes(options = {}) {
+  const browseStartedAt = Date.now()
+  const deepScan = Boolean(options.deepScan)
+  const defaultPages = deepScan ? getConfiguredPages() : getConfiguredNormalPages()
+  const maxPages = Math.max(1, Math.min(MAX_CR_PAGES, options.maxPages || defaultPages))
+  const minPages = Math.max(1, Math.min(maxPages, options.minPages ?? Math.min(maxPages, 2)))
+  const limit = Number(options.limit) > 0 ? Math.floor(Number(options.limit)) : 0
+  const allowed = getAllowedAudioLocales()
+  const seenSet = options.seenSet instanceof Set ? options.seenSet : new Set(loadSeen())
+  const trackState = options.trackState ?? null
+
+  const browsePage = async (index, start) => {
+    const params = { n: BROWSE_PAGE_SIZE, start, sort_by: 'newly_added', type: 'episode', locale: 'es-419' }
+    try {
+      return await crFetch('/content/v2/discover/browse', params, CR_BETA, BROWSE_TIMEOUT_MS)
+    } catch (error) {
+      const retryableHttp = /CR API HTTP (?:400|403|404|405|429|5\d\d)/.test(error.message)
+      if (!retryableHttp && !error.isNetworkError) throw error
+      console.warn(`[CR-Notify] Browse beta falló en página ${index + 1}; probando www: ${error.message}`)
+      return crFetch('/content/v2/discover/browse', params, CR_BASE, BROWSE_TIMEOUT_MS)
+    }
+  }
+
+  const acceptedById = new Map()
+  const seenRawIds = new Set()
+  const dropped = new Map()
+  const drop = (reason) => dropped.set(reason, (dropped.get(reason) || 0) + 1)
+  let totalRaw = 0
+  let totalDropped = 0
+  let pagesFetched = 0
+  let newestCandidate = null
+  const nowLimit = Date.now() + 60_000
+
+  // Detección más rápida: las primeras páginas se piden en tandas paralelas
+  // (CR_BROWSE_PARALLEL) en lugar de una por una; se siguen paginando en orden.
+  const fetchPageBatch = async (indices) => {
+    const results = await Promise.all(indices.map(async (index) => {
+      const start = index === 0 ? 0 : index * BROWSE_PAGE_STEP
+      try {
+        return { index, ok: true, response: await browsePage(index, start) }
+      } catch (error) {
+        return { index, ok: false, error }
+      }
+    }))
+    return results
+  }
+
+  let index = 0
+  while (index < maxPages) {
+    const batchCount = Math.min(BROWSE_PARALLEL, maxPages - index)
+    const indices = Array.from({ length: batchCount }, (_, i) => index + i)
+    const results = await fetchPageBatch(indices)
+    const firstFailed = results.find((r) => !r.ok)
+    if (firstFailed && firstFailed.index === 0) throw firstFailed.error
+    for (const result of results) {
+      if (!result.ok) {
+        console.warn(`[CR-Notify] Página ${result.index + 1} falló; se detiene el paginado: ${result.error.message}`)
+        continue
+      }
+      const response = result.response
+      pagesFetched++
+      const pageRows = Array.isArray(response?.data) ? response.data : response?.items || []
+      if (!pageRows.length) {
+        index += batchCount
+        continue
+      }
+
+      let unseenAcceptedInPage = 0
+      let seenAcceptedInPage = 0
+      let trackChangesInPage = 0
+      totalRaw += pageRows.length
+
+      for (const row of pageRows) {
+        const episode = normalizeEpisode(row, allowed)
+        if (episode.airTime > 0 && episode.airTime <= nowLimit && (!newestCandidate || episode.airTime > newestCandidate.airTime)) {
+          newestCandidate = episode
+        }
+        if (!episode.id || !episode.series) {
+          drop('incompleto')
+          totalDropped++
+          continue
+        }
+        if (episode.audioLocale && !allowed.has(episode.audioLocale)) {
+          if (!seenRawIds.has(episode.id)) {
+            seenRawIds.add(episode.id)
+            drop(episode.audioLocale)
+            totalDropped++
+          }
+          continue
+        }
+        seenRawIds.add(episode.id)
+        if (acceptedById.has(episode.id)) {
+          acceptedById.set(episode.id, mergeEpisodes(acceptedById.get(episode.id), episode))
+          continue
+        }
+        acceptedById.set(episode.id, episode)
+        if (seenSet.size) {
+          if (!seenSet.has(episode.id)) {
+            unseenAcceptedInPage++
+          } else {
+            seenAcceptedInPage++
+            if (hasPendingTrackOrVersionChange(episode, trackState, seenSet, allowed)) {
+              trackChangesInPage++
+            }
+          }
+        }
+      }
+
+      index += batchCount
+      const lastIndex = indices[indices.length - 1]
+
+      if (pageRows.length < BROWSE_PAGE_SIZE) { index = maxPages; break }
+      if (limit > 0 && acceptedById.size >= limit) { index = maxPages; break }
+
+      // Solo detener temprano cuando ya cubrimos minPages, la página tiene episodios válidos
+      // conocidos (no es puro relleno de doblajes descartados) y no hubo nuevos ni cambios de pistas.
+      if (!deepScan && seenSet.size && lastIndex + 1 >= minPages && unseenAcceptedInPage === 0 && trackChangesInPage === 0 && seenAcceptedInPage > 0) {
+        console.log(`[CR-Notify] Página ${lastIndex + 1} ya conocida (${seenAcceptedInPage} vistos); se detiene el paginado.`)
+        break
+      }
+    }
+  }
+
+  // Conserva el orden de Crunchyroll, igual que Rikka-TakaradaMD.
+  const unique = [...acceptedById.values()]
+  const browseMs = Date.now() - browseStartedAt
+  runtime.stats.lastBrowseMs = browseMs
+  const detail = dropped.size ? ` (${[...dropped].map(([reason, count]) => `${reason}:${count}`).join(', ')})` : ''
+  console.log(`[CR-Notify] Browse (${pagesFetched}p${deepScan ? ' profundo' : ''}, ${browseMs}ms): ${totalRaw} recibidos | ${unique.length} aceptados | ${totalDropped} descartados${detail}`)
+  if (newestCandidate) {
+    const minutes = Math.max(0, Math.round((Date.now() - newestCandidate.airTime) / 60000))
+    console.log(`[CR-Notify] Más reciente del API: ${newestCandidate.series} Ep. ${newestCandidate.epNum} (${newestCandidate.audioLocale || '?'}) | hace ${minutes} min`)
+  }
+  return unique
+}
+
+async function fetchLatest(options = {}) {
+  return fetchBrowseEpisodes(options)
+}
+
 function numericEpNum(value) {
   const parsed = Number(value)
   return Number.isFinite(parsed) ? parsed : null
 }
+
 function compareNotifications(left, right) {
   const leftTime = left.episode.airTime || 0
   const rightTime = right.episode.airTime || 0
-  if (leftTime > 0 && rightTime > 0 && leftTime !== rightTime) return leftTime - rightTime
+  if (leftTime > 0 && rightTime > 0 && leftTime !== rightTime) {
+    return leftTime - rightTime
+  }
   if (left.episode.series === right.episode.series) {
     const leftEp = numericEpNum(left.episode.epNum)
     const rightEp = numericEpNum(right.episode.epNum)
-    if (leftEp !== null && rightEp !== null && leftEp !== rightEp) return leftEp - rightEp
+    if (leftEp !== null && rightEp !== null && leftEp !== rightEp) {
+      return leftEp - rightEp
+    }
   }
+  // Empate: el índice mayor apareció más abajo (más antiguo) en el feed newest-first.
   return (right.browseIndex ?? 0) - (left.browseIndex ?? 0)
 }
 
-function detectNotifications(current, seen, tracks) {
+function detectNotifications(current, seen, tracks, allowed = getAllowedAudioLocales()) {
   const seenIds = new Set(seen)
-  const topLevelIds = new Set(current.map(ep => ep.id))
+  const topLevelIds = new Set(current.map((episode) => episode.id))
   const emittedVersionGuids = new Set()
   const notifications = []
   let trackUpdates = 0
@@ -1570,31 +1217,39 @@ function detectNotifications(current, seen, tracks) {
   for (let browseIndex = 0; browseIndex < current.length; browseIndex++) {
     const episode = current[browseIndex]
     if (!seenIds.has(episode.id)) {
-      notifications.push({ type: 'episode', key: `ep:${episode.id}`, episode, browseIndex })
+      notifications.push({
+        type: 'episode',
+        key: `ep:${episode.id}`,
+        episode,
+        browseIndex,
+      })
       continue
     }
 
     const previous = tracks[episode.id]
     if (!previous) {
+      // Caché de idiomas nueva: registra lo actual sin generar avisos retroactivos.
       rememberEpisodeTracks(tracks, episode)
       trackStateChanged = true
       continue
     }
 
+    // Detecta doblajes nuevos agregados dentro de episode_metadata.versions sin avisos retroactivos.
     if (!Array.isArray(previous.versionGuids)) {
-      const initialGuids = [...new Set((Array.isArray(episode.versions) ? episode.versions : []).map(v => v?.guid).filter(Boolean))]
+      const initialGuids = [...new Set((Array.isArray(episode.versions) ? episode.versions : []).map((ver) => ver?.guid).filter(Boolean))]
       backfillTrackField(tracks, episode.id, { versionGuids: initialGuids })
       trackStateChanged = true
     } else if (Array.isArray(episode.versions) && episode.versions.length) {
       const previousVersions = new Set(previous.versionGuids)
       for (const ver of episode.versions) {
-        if (!ver.guid || ver.guid === episode.id || !ver.audioLocale || !ALLOWED_LOCALES.has(ver.audioLocale)) continue
+        if (!ver.guid || ver.guid === episode.id || !ver.audioLocale || !allowed.has(ver.audioLocale)) continue
         if (seenIds.has(ver.guid) || previousVersions.has(ver.guid) || topLevelIds.has(ver.guid) || emittedVersionGuids.has(ver.guid)) continue
         emittedVersionGuids.add(ver.guid)
+        const versionEpisode = buildVersionEpisode(episode, ver)
         notifications.push({
           type: 'episode',
           key: `ver:${episode.id}:${ver.guid}`,
-          episode: buildVersionEpisode(episode, ver),
+          episode: versionEpisode,
           parentId: episode.id,
           versionGuid: ver.guid,
           browseIndex,
@@ -1604,29 +1259,28 @@ function detectNotifications(current, seen, tracks) {
     }
 
     const previousSubs = new Set(Array.isArray(previous.subLocales) ? previous.subLocales : [])
-    const newSubs = (episode.subLocales || []).filter(locale => !previousSubs.has(locale))
+    const newSubs = (episode.subLocales || []).filter((locale) => !previousSubs.has(locale))
     const isSpanishDub = SPANISH_AUDIO_LOCALES.has(episode.audioLocale)
     const addedSubLocales = isSpanishDub ? [] : newSubs
     const knownAudio = getKnownAudioLocales(previous)
-    const addedAudioLocale = episode.audioLocale && !knownAudio.has(episode.audioLocale) ? episode.audioLocale : ''
+    const addedAudioLocale = episode.audioLocale && !knownAudio.has(episode.audioLocale)
+      ? episode.audioLocale
+      : ''
 
     if (isSpanishDub && newSubs.length && !addedAudioLocale) {
-      backfillTrackField(tracks, episode.id, { subLocales: [...new Set([...previousSubs, ...newSubs])] })
+      const mergedSubs = [...new Set([...previousSubs, ...newSubs])]
+      backfillTrackField(tracks, episode.id, { subLocales: mergedSubs })
       trackStateChanged = true
     }
 
     if (addedSubLocales.length || addedAudioLocale) {
+      const key = `trk:${episode.id}:${addedAudioLocale}:${[...addedSubLocales].sort().join(',')}`
       notifications.push({
         type: 'tracks',
-        // Clave estable por episodio: evita perder deliveredJids si llegan más subtítulos mientras reintenta.
-        key: `trk:${episode.id}`,
+        key,
         episode,
         addedSubLocales,
         addedAudioLocale,
-        // Si entre los subtítulos nuevos hay español, AutoDL lo descarga:
-        // un episodio ya visto que nunca se bajó (p. ej. salió solo con subs
-        // en inglés) se encola cuando le llegan los subs en español.
-        spanishSubsAdded: addedSubLocales.some(l => String(l).toLowerCase().startsWith('es-')),
         browseIndex,
       })
       trackUpdates++
@@ -1641,48 +1295,46 @@ function detectNotifications(current, seen, tracks) {
   }
 }
 
-async function fetchNewEpisodes(deep = false) {
+async function fetchNew({ deepScan = false } = {}) {
   const seen = loadSeen()
-  const seenSet = new Set(seen)
-  const minPages = deep ? DEEP_SCAN_PAGES : getPageCount()
-  const maxPages = Math.max(minPages, DEEP_SCAN_PAGES)
-
-  let valid
-  try {
-    if (deep) console.log(`[CR-Notify] Deep scan: revisando ${minPages} páginas...`)
-    valid = await fetchBrowseEpisodes(minPages, { maxPages, seenSet })
-  } catch (err) {
-    console.error(`[CR-Notify] API browse no disponible: ${err.message}`)
-    throw err
-  }
-
-  if (!valid.length) return []
-
   const tracks = loadTrackState()
-
-  if (seen.length === 0) {
-    const chronological = [...valid].reverse()
-    const seedIds = []
-    const baseline = {}
-    for (const ep of chronological) {
-      seedIds.push(ep.id)
-      for (const ver of ep.versions || []) {
-        if (ver?.guid && ver.audioLocale && ALLOWED_LOCALES.has(ver.audioLocale)) seedIds.push(ver.guid)
-      }
-      rememberEpisodeTracks(baseline, ep)
-    }
-    saveSeen(seedIds)
-    saveTrackState(baseline)
-    console.log(`[CR-Notify] Caché inicial sembrado con ${valid.length} episodios (${seedIds.length} IDs).`)
+  const isSeeding = !seen.length
+  const allowed = getAllowedAudioLocales()
+  const current = await fetchLatest({
+    deepScan: deepScan || isSeeding,
+    seenSet: new Set(seen),
+    trackState: tracks,
+  })
+  if (!current.length) {
+    console.log('[CR-Notify] Revisión: no se encontraron episodios válidos.')
     return []
   }
 
-  const { notifications, trackUpdates, versionUpdates, trackStateChanged } = detectNotifications(valid, seen, tracks)
+  if (isSeeding) {
+    // Guardar de más antiguo a más nuevo para que slice(-MAX_SEEN) nunca expulse los más recientes.
+    const chronological = [...current].reverse()
+    const seedIds = []
+    const baseline = {}
+    for (const episode of chronological) {
+      seedIds.push(episode.id)
+      for (const ver of episode.versions || []) {
+        if (ver?.guid && ver.audioLocale && allowed.has(ver.audioLocale)) seedIds.push(ver.guid)
+      }
+      rememberEpisodeTracks(baseline, episode)
+    }
+    saveSeen(seedIds)
+    saveTrackState(baseline)
+    savePending({})
+    console.log(`[CR-Notify] Caché inicial sembrado con ${current.length} episodios (${seedIds.length} IDs).`)
+    return []
+  }
+
+  const { notifications, trackUpdates, versionUpdates, trackStateChanged } = detectNotifications(current, seen, tracks, allowed)
   if (trackStateChanged) saveTrackState(tracks)
-  _stats.lastNewCount = notifications.filter(n => n.type === 'episode').length
-  _stats.lastTrackCount = trackUpdates
-  console.log(`[CR-Notify] Revisión (${_stats.lastPagesFetched} pág.): ${valid.length} válidos | ${_stats.lastNewCount} nuevos (${versionUpdates} versión) | ${trackUpdates} pista(s) | ${seen.length} registrados.`)
-  await enrichWithSeriesTitles(notifications.map(n => n.episode))
+  const newEpisodes = notifications.filter((item) => item.type === 'episode').length
+  runtime.stats.lastNewCount = newEpisodes
+  runtime.stats.lastTrackCount = trackUpdates
+  console.log(`[CR-Notify] Revisión: ${current.length} válidos | ${newEpisodes} episodios nuevos (${versionUpdates} por versión) | ${trackUpdates} actualización(es) de idioma | ${seen.length} registrados.`)
   return notifications
 }
 
@@ -1691,20 +1343,14 @@ function markSeen(id) {
   const seen = loadSeen()
   if (!seen.includes(id)) saveSeen([...seen, id])
 }
+
 function markTracksSeen(episode) {
   if (!episode?.id) return
   const tracks = loadTrackState()
   rememberEpisodeTracks(tracks, episode)
   saveTrackState(tracks)
 }
-function markVersionGuidSeen(parentId, guid) {
-  const tracks = loadTrackState()
-  const prev = tracks[parentId] || {}
-  backfillTrackField(tracks, parentId, {
-    versionGuids: [...new Set([...(Array.isArray(prev.versionGuids) ? prev.versionGuids : []), guid])],
-  })
-  saveTrackState(tracks)
-}
+
 function commitNotificationState(notification) {
   markSeen(notification.episode.id)
   if (notification.parentId && notification.versionGuid) {
@@ -1733,213 +1379,498 @@ function commitNotificationState(notification) {
   markTracksSeen(notification.episode)
 }
 
-async function getLatestEpisodes(limit = 10) {
-  const episodes = await fetchBrowseEpisodes()
-  const sliced = episodes.slice(0, limit)
-  // El título ya viene del browse; el enriquecimiento MAL es opcional y en
-  // serie (no bloquea el envío con 10 títulos si CR_MAL_NOTIFY=0).
-  if (cfgNotifyEnrich()) await enrichWithSeriesTitles(sliced)
-  return sliced
+const FLAGS = {
+  'ja-JP': '🇯🇵',
+  'zh-CN': '🇨🇳',
+  'zh-TW': '🇹🇼',
+  'ko-KR': '🇰🇷',
+  'es-419': '🇲🇽',
+  'es-LA': '🇲🇽',
+  'es-ES': '🇪🇸',
+  'en-US': '🇺🇸',
+  'en-GB': '🇬🇧',
+  en: '🇺🇸',
+}
+const LOCALES = {
+  'ja-JP': 'Japonés',
+  'zh-CN': 'Chino',
+  'zh-TW': 'Chino (Taiwán)',
+  'ko-KR': 'Coreano',
+  'es-419': 'Latino',
+  'es-LA': 'Latino',
+  'es-ES': 'Castellano',
+  'en-US': 'Inglés',
+  'en-GB': 'Inglés',
+  en: 'Inglés',
 }
 
-function cfgNotifyEnrich() {
-  const raw = process.env.CR_MAL_NOTIFY
-  if (raw === undefined || raw === '') return true
-  return !/^(0|false|off|no)$/i.test(String(raw).trim())
+function subtitleLine(episode) {
+  if (SPANISH_AUDIO_LOCALES.has(episode.audioLocale)) return ''
+  const subs = new Set(episode.subLocales || [])
+  if (subs.has('es-419')) return '> 🇲🇽 Sub Español\n'
+  if (subs.has('es-ES')) return '> 🇪🇸 Sub Español Castellano\n'
+  if ([...subs].some((code) => code === 'en' || code.startsWith('en-'))) return '> 🇺🇸 Sub English\n'
+  return ''
 }
 
-const ES_ERROR_CONEXION_CR = /connection closed|stream errored|timed out|econnreset|econnrefused|socket hang up|precondition required|connection lost|websocket.*closed|not connected/i
-const CR_SEND_RETRIES_MS = [0, 8_000, 20_000]
+function formatLocale(locale) {
+  return `${FLAGS[locale] || '🌐'} ${LOCALES[locale] || locale || 'Desconocido'}`
+}
 
-function socketSirve(sock) {
-  if (!sock || typeof sock.sendMessage !== 'function') return false
-  const ws = sock.ws
-  if (ws) {
-    if (typeof ws.isOpen === 'boolean') return ws.isOpen
-    if (typeof ws.readyState === 'number') return ws.readyState === 1
+function caption(episode, notification = null) {
+  const flag = FLAGS[episode.audioLocale] || '🌐'
+  const language = LOCALES[episode.audioLocale] || episode.audioLocale || 'Desconocido'
+  const title = episode.epTitle ? `Ep. ${episode.epNum} - ${episode.epTitle}` : `Ep. ${episode.epNum}`
+  const changes = []
+  if (notification?.addedAudioLocale) changes.push(`Audio: ${formatLocale(notification.addedAudioLocale)}`)
+  if (notification?.addedSubLocales?.length) changes.push(`Subtítulos: ${notification.addedSubLocales.map(formatLocale).join(', ')}`)
+  const updateLine = changes.length ? `🆕 Nuevas pistas disponibles\n${changes.join('\n')}\n\n` : ''
+  return `${updateLine}📺 ${episode.series}\n🎬 ${title}\n${flag} ${language}\n${subtitleLine(episode)}\n${episode.link}`
+}
+
+const configuredAnilistMode = String(process.env.CR_ANILIST_TITLE || 'romaji').trim().toLowerCase()
+const ANILIST_TITLE_MODE = ['romaji', 'english', 'native'].includes(configuredAnilistMode) ? configuredAnilistMode : 'romaji'
+
+function parseTitle(value) {
+  const withoutParentheses = String(value || '').replace(/\([^)]*\)/gu, ' ')
+  const seasonMatch = withoutParentheses.match(/\bseason\s*(\d+)\b|\b(\d+)(?:st|nd|rd|th)\s+season\b|\btemporada\s*(\d+)\b|\bs\s*(\d+)\b/i)
+  const season = seasonMatch ? Number(seasonMatch.slice(1).find(Boolean)) : null
+  const fullNormalized = withoutParentheses.normalize('NFD')
+    .replace(/\p{M}/gu, '')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .replace(/\b(?:dub|dubbed)\s*$/u, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  const withoutSeason = seasonMatch ? withoutParentheses.replace(seasonMatch[0], ' ') : withoutParentheses
+  const normalized = withoutSeason.normalize('NFD')
+    .replace(/\p{M}/gu, '')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .replace(/\b(?:dub|dubbed)\s*$/u, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  return { normalized, search: fullNormalized, tokens: normalized ? normalized.split(' ') : [], season }
+}
+
+function diceSimilarity(leftTokens, rightTokens) {
+  const left = new Set(leftTokens)
+  const right = new Set(rightTokens)
+  if (!left.size || !right.size) return 0
+  let overlap = 0
+  for (const token of left) if (right.has(token)) overlap++
+  return (2 * overlap) / (left.size + right.size)
+}
+
+function scoreAnilistCandidate(source, media) {
+  const title = media?.title || {}
+  const aliases = [title.romaji, title.english, title.native, ...(Array.isArray(media?.synonyms) ? media.synonyms : [])]
+    .filter((candidate) => typeof candidate === 'string' && candidate.trim())
+    .map(parseTitle)
+  const similarity = Math.max(0, ...aliases.map((alias) => diceSimilarity(source.tokens, alias.tokens)))
+  const candidateSeason = aliases.find((alias) => alias.season !== null)?.season ?? null
+  let score = similarity
+  if (source.season !== null) {
+    if (candidateSeason === source.season) score += 0.35
+    else if (candidateSeason !== null) score -= 0.5
+    else if (source.season >= 2) score -= 0.55
   }
+  if ((source.season === null || source.season === 1) && candidateSeason !== null && candidateSeason >= 2) {
+    score -= 0.4
+  }
+  return { media, similarity, score }
+}
+
+function titleHasSeason(title, season) {
+  const value = String(title || '').trim()
+  if (new RegExp(`(?:season\\s*${season}\\b|temporada\\s*${season}\\b|第\\s*${season}\\s*期|第${season}クール|\\b${season}(?:st|nd|rd|th)\\s+season\\b|\\bs\\s*${season}\\b)`, 'iu').test(value)) {
+    return true
+  }
+  if (season >= 2 && new RegExp(`(?:^|\\s)${season}$`, 'u').test(value)) return true
+  const roman = { 2: 'II', 3: 'III', 4: 'IV', 5: 'V', 6: 'VI', 7: 'VII', 8: 'VIII', 9: 'IX', 10: 'X' }[season]
+  if (roman && new RegExp(`(?:^|\\s)${roman}$`, 'u').test(value)) return true
+  return false
+}
+
+function rememberAnilistMemory(key, value, ttlMs) {
+  anilistMemoryCache.set(key, { value, expiresAt: Date.now() + ttlMs })
+  if (anilistMemoryCache.size > ANILIST_CACHE_MAX_ENTRIES) {
+    anilistMemoryCache.delete(anilistMemoryCache.keys().next().value)
+  }
+}
+
+function saveAnilistDiskTitle(key, title) {
+  anilistDiskCache[key] = { title, savedAt: Date.now() }
+  const bounded = Object.fromEntries(Object.entries(anilistDiskCache)
+    .sort((a, b) => a[1].savedAt - b[1].savedAt)
+    .slice(-ANILIST_CACHE_MAX_ENTRIES))
+  for (const cachedKey of Object.keys(anilistDiskCache)) delete anilistDiskCache[cachedKey]
+  Object.assign(anilistDiskCache, bounded)
+  try { atomicWrite(ANILIST_CACHE_PATH, anilistDiskCache) } catch (error) {
+    console.warn(`[CR-Notify] No se pudo guardar caché AniList: ${error.message}`)
+  }
+}
+
+async function anilistTitle(name) {
+  const source = parseTitle(name)
+  if (!source.normalized) return name
+  const key = `v2|${ANILIST_TITLE_MODE}|${source.search}|s${source.season ?? 'x'}`
+  const now = Date.now()
+  const memory = anilistMemoryCache.get(key)
+  if (memory && memory.expiresAt > now) return memory.value || name
+  if (memory) anilistMemoryCache.delete(key)
+
+  const disk = anilistDiskCache[key]
+  if (disk?.title && Number.isFinite(disk.savedAt) && now - disk.savedAt < ANILIST_CACHE_TTL_MS) {
+    rememberAnilistMemory(key, disk.title, ANILIST_CACHE_TTL_MS - (now - disk.savedAt))
+    return disk.title
+  }
+  if (disk) delete anilistDiskCache[key]
+  if (anilistInFlight.has(key)) return anilistInFlight.get(key)
+
+  const task = (async () => {
+    const query = 'query ($search: String) { Page(perPage: 10) { media(search: $search, type: ANIME, isAdult: false, format_not_in: [MUSIC], sort: SEARCH_MATCH) { title { romaji english native } synonyms } } }'
+    const request = async (search) => {
+      const response = await fetch('https://graphql.anilist.co', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ query, variables: { search } }),
+        signal: AbortSignal.timeout(ANILIST_TIMEOUT_MS),
+      })
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      const data = await response.json()
+      if (Array.isArray(data?.errors) && data.errors.length) throw new Error(data.errors[0]?.message || 'error GraphQL')
+      return data?.data?.Page?.media || []
+    }
+    const rankCandidates = (list) => list.map((media) => scoreAnilistCandidate(source, media))
+      .filter((candidate) => candidate.similarity >= 0.5 && candidate.score >= 0.6)
+      .sort((a, b) => b.score - a.score || b.similarity - a.similarity)
+
+    const candidates = await request(source.search)
+    let ranked = rankCandidates(candidates)
+    if (!ranked.length && source.search !== source.normalized) {
+      ranked = rankCandidates(await request(source.normalized))
+    }
+    const best = ranked[0]?.media
+    let title = best?.title?.[ANILIST_TITLE_MODE] || best?.title?.native || best?.title?.romaji || best?.title?.english || null
+    if (!title) {
+      rememberAnilistMemory(key, null, ANILIST_NO_MATCH_TTL_MS)
+      return name
+    }
+    if (source.season !== null && !titleHasSeason(title, source.season)) title += ` — Temporada ${source.season}`
+    rememberAnilistMemory(key, title, ANILIST_CACHE_TTL_MS)
+    saveAnilistDiskTitle(key, title)
+    return title
+  })().catch((error) => {
+    console.warn(`[CR-Notify] AniList falló para "${name}": ${error.message}`)
+    rememberAnilistMemory(key, null, ANILIST_ERROR_TTL_MS)
+    return name
+  }).finally(() => {
+    anilistInFlight.delete(key)
+  })
+  anilistInFlight.set(key, task)
+  return task
+}
+
+async function fetchImageBuffer(url) {
+  if (!url) return null
+  try {
+    const response = await tlsFetch(url, {
+      headers: { Accept: 'image/*,*/*;q=0.8' },
+      signal: AbortSignal.timeout(IMAGE_TIMEOUT_MS),
+    })
+    if (!response.ok) return null
+    const length = Number(response.headers?.get?.('content-length') || 0)
+    if (length > IMAGE_MAX_BYTES) return null
+    const buffer = Buffer.from(await response.arrayBuffer())
+    return buffer.length > 0 && buffer.length <= IMAGE_MAX_BYTES ? buffer : null
+  } catch {
+    return null
+  }
+}
+
+function writeTempImage(buffer) {
+  if (!buffer?.length) return null
+  const filePath = path.join(TMP_DIR, `cr-img-${process.pid}-${crypto.randomUUID().slice(0, 8)}.img`)
+  try {
+    fs.writeFileSync(filePath, buffer)
+    try { fs.chmodSync(filePath, 0o600) } catch {}
+    return filePath
+  } catch {
+    try { fs.unlinkSync(filePath) } catch {}
+    return null
+  }
+}
+
+function formatAgeMs(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return '—'
+  const totalSec = Math.round(ms / 1000)
+  if (totalSec < 60) return `${totalSec}s`
+  const mins = Math.floor(totalSec / 60)
+  const secs = totalSec % 60
+  if (mins < 60) return `${mins}m ${String(secs).padStart(2, '0')}s`
+  const hours = Math.floor(mins / 60)
+  return `${hours}h ${String(mins % 60).padStart(2, '0')}m`
+}
+
+async function prepareEpisodePayload(episode, notification = null) {
+  const prepStartedAt = Date.now()
+  const [resolvedSeries, imageBuffer] = await Promise.all([
+    anilistTitle(episode.series),
+    episode.image ? fetchImageBuffer(episode.image) : Promise.resolve(null),
+  ])
+  const imageFilePath = imageBuffer ? writeTempImage(imageBuffer) : null
+  let cleaned = false
+  return {
+    text: caption({ ...episode, series: resolvedSeries }, notification),
+    imageBuffer,
+    imageFilePath,
+    imageUrl: episode.image || '',
+    // Baileys cifra medios para grupos/chats y sube crudo para canales (@newsletter);
+    // usar cachés separadas evita cruzar formatos y reutiliza una sola subida por tipo.
+    groupMediaCache: new Map(),
+    newsletterMediaCache: new Map(),
+    prepMs: Date.now() - prepStartedAt,
+    cleanup() {
+      if (cleaned) return
+      cleaned = true
+      if (imageFilePath) {
+        try { fs.unlinkSync(imageFilePath) } catch {}
+      }
+    },
+  }
+}
+
+async function deliverPayload(sock, jid, payload, quoted = null) {
+  const baseOptions = quoted ? { quoted } : {}
+  const mediaCache = isNewsletterJid(jid) ? payload.newsletterMediaCache : payload.groupMediaCache
+  const mediaOptions = mediaCache ? { ...baseOptions, mediaCache } : baseOptions
+
+  if (payload.imageFilePath) {
+    try {
+      await sock.sendMessage(jid, { image: { url: payload.imageFilePath }, caption: payload.text }, mediaOptions)
+      return
+    } catch (error) {
+      console.warn(`[CR-Notify] Envío de imagen (caché local) falló para ${jid}; probando respaldo: ${error.message}`)
+    }
+  }
+  if (payload.imageBuffer) {
+    try {
+      await sock.sendMessage(jid, { image: payload.imageBuffer, caption: payload.text }, baseOptions)
+      return
+    } catch (error) {
+      console.warn(`[CR-Notify] Envío de imagen (buffer) falló para ${jid}; probando respaldo: ${error.message}`)
+    }
+  }
+  if (payload.imageUrl) {
+    try {
+      await sock.sendMessage(jid, { image: { url: payload.imageUrl }, caption: payload.text }, mediaOptions)
+      return
+    } catch (error) {
+      console.warn(`[CR-Notify] Envío de imagen (URL) falló para ${jid}; enviando solo texto: ${error.message}`)
+    }
+  }
+  await sock.sendMessage(jid, { text: payload.text }, baseOptions)
+}
+
+async function sendEpisode(sock, jid, episode, quoted = null, notification = null) {
+  const payload = await prepareEpisodePayload(episode, notification)
+  try {
+    await deliverPayload(sock, jid, payload, quoted)
+  } finally {
+    payload.cleanup()
+  }
+}
+
+async function withLock(fn) {
+  const previous = runtime.lock
+  let release
+  runtime.lock = new Promise((resolve) => { release = resolve })
+  await previous
+  try { return await fn() } finally { release() }
+}
+
+function getSock(fallback) {
+  return global.sock || fallback || runtime.storedSock || null
+}
+
+function isSockReady(sock) {
+  if (!sock || typeof sock.sendMessage !== 'function') return false
+  if (sock.ws?.isClosed === true || sock.ws?.isClosing === true || sock.ws?.isConnecting === true) return false
+  if (typeof sock.ws?.readyState === 'number' && sock.ws.readyState !== 1) return false
+  if ('user' in sock && !sock.user?.id && !sock.authState?.creds?.me?.id) return false
   return true
 }
 
-function getConn(preferred = null) {
-  for (const candidate of [global.conn, global.crConn, preferred, storedConn]) {
-    if (socketSirve(candidate)) return candidate
+function getCronIntervalMs(cfg) {
+  const configuredMs = Number(cfg.intervalMs)
+  if (Number.isFinite(configuredMs) && configuredMs >= 1_000) return Math.min(configuredMs, 60 * 60_000)
+  const minutesRaw = cfg.minutes ?? process.env.CR_MINUTES
+  // Detección ultrarrápida por defecto: cada 30 segundos se consulta el feed.
+  if (minutesRaw === undefined || minutesRaw === '') return 30_000
+  const minutes = Math.min(60, Math.max(1, Math.floor(Number(minutesRaw) || 1)))
+  return minutes * 60_000
+}
+
+function formatCronInterval(intervalMs) {
+  return intervalMs % 60_000 === 0
+    ? `${intervalMs / 60_000} min`
+    : `${Math.round(intervalMs / 1000)} s`
+}
+
+function stopCron() {
+  runtime.cronGen = (runtime.cronGen || 0) + 1
+  if (runtime.cronTimer) clearTimeout(runtime.cronTimer)
+  runtime.cronTimer = null
+}
+
+function startCron(sock) {
+  if (sock) runtime.storedSock = sock
+  stopCron()
+  const gen = runtime.cronGen
+  const cfg = loadCfg()
+  if (cfg.cronDisabled) {
+    console.log(`[CR-Notify] Monitoreo detenido por configuración. Usa ${getPrefix()}crstart para reanudarlo.`)
+    return
   }
-  return null
-}
-
-async function enviarMensajeCR(preferredConn, jid, content, opts = {}) {
-  let lastError = null
-  for (let i = 0; i < CR_SEND_RETRIES_MS.length; i++) {
-    if (i > 0) await delay(CR_SEND_RETRIES_MS[i])
-    const live = getConn(preferredConn)
-    if (!live) {
-      lastError = new Error('Connection Closed')
-      continue
-    }
-    try {
-      return await live.sendMessage(jid, content, opts)
-    } catch (err) {
-      lastError = err instanceof Error ? err : new Error(String(err))
-      if (!ES_ERROR_CONEXION_CR.test(lastError.message)) throw lastError
-    }
+  const intervalMs = getCronIntervalMs(cfg)
+  const intervalLabel = formatCronInterval(intervalMs)
+  const schedule = (waitMs) => {
+    if (gen !== runtime.cronGen) return
+    const timer = setTimeout(async () => {
+      if (gen !== runtime.cronGen) return
+      if (!fs.existsSync(CURRENT_FILE_PATH)) {
+        stopCron()
+        return
+      }
+      const startedAt = Date.now()
+      let rateLimited = false
+      let skippedReason = null
+      try {
+        const result = await checkAndSend(getSock(), false)
+        skippedReason = result?.skipped || null
+      } catch (error) {
+        rateLimited = error?.status === 429 || /HTTP 429/.test(error?.message || '')
+        runtime.stats.lastError = error.message
+        runtime.stats.lastErrorAt = Date.now()
+        runtime.stats.consecutiveErrors = (runtime.stats.consecutiveErrors || 0) + 1
+        if (rateLimited) runtime.stats.consecutiveRateLimits = (runtime.stats.consecutiveRateLimits || 0) + 1
+        console.error('[CR-Notify] Cron:', error.message)
+      }
+      if (gen !== runtime.cronGen) return
+      let nextWaitMs = skippedReason === 'disconnected'
+        ? Math.min(intervalMs, 15_000)
+        : Math.max(1_000, intervalMs - (Date.now() - startedAt))
+      if (rateLimited) {
+        const backoffMs = Math.min(10 * 60_000, 60_000 * 2 ** Math.min((runtime.stats.consecutiveRateLimits || 1) - 1, 3))
+        nextWaitMs = Math.max(nextWaitMs, backoffMs)
+        console.warn(`[CR-Notify] Rate limit (429); pausando ${Math.round(nextWaitMs / 1000)}s antes de reintentar.`)
+      }
+      schedule(nextWaitMs)
+    }, waitMs)
+    runtime.cronTimer = timer
+    timer.unref?.()
   }
-  throw lastError || new Error('Connection Closed')
+  schedule(10_000)
+  console.log(`[CR-Notify] Cron activo → cada ${intervalLabel} | ${(cfg.targetJids || []).length} destino(s) configurado(s) | ${getConfiguredNormalPages()} pág. normal / ${getConfiguredPages()} pág. profundo`)
+  console.log(`[CR-Notify] Auto-inicio | Destinos: ${(cfg.targetJids || []).length} | Modo: ${cfg.loggedIn ? 'Cuenta real' : 'Anónimo'} | Cron: ON`)
+  console.log(`[CR-Notify] Delays → JID: ${SEND_JID_DELAY_MS}ms | Ep: ${SEND_DELAY_MS}ms | Browse: ${BROWSE_TIMEOUT_MS}ms`)
 }
 
-async function sendItem(conn, jid, ep, quoted = null, preCaption = null) {
-  const caption = preCaption || formatCaption(ep)
-  const opts = quoted ? { quoted } : {}
-  if (ep.image) {
-    try {
-      await enviarMensajeCR(conn, jid, { image: { url: ep.image }, caption }, opts)
-      return
-    } catch (err) {
-      if (ES_ERROR_CONEXION_CR.test(err?.message || '')) throw err
-      await delay(500)
-    }
-  }
-  await enviarMensajeCR(conn, jid, { text: caption }, opts)
-}
-
-let cronTimer = null
-let healthTimer = null
-let storedConn = null
-let cronRunning = false
-let cronGen = 0
-
-function loadPending() {
-  try {
-    const raw = JSON.parse(readFileSync(PENDING_PATH, 'utf-8'))
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
-    const entries = Object.entries(raw).filter(([, entry]) => entry && typeof entry === 'object' && !Array.isArray(entry))
-    return Object.fromEntries(entries.slice(-MAX_PENDING_ENTRIES))
-  } catch { return {} }
-}
-function savePending(pending) {
-  try { writeJsonAtomic(PENDING_PATH, Object.fromEntries(Object.entries(pending).slice(-MAX_PENDING_ENTRIES))) } catch {}
-}
-
-async function checkAndSend(conn, manual = false) {
-  const activeConn = getConn(conn)
-  if (cronRunning) {
+async function checkAndSend(sock, manual = false) {
+  const activeSock = getSock(sock)
+  if (runtime.cronRunning) {
     if (manual) console.log('[CR-Notify] Revisión manual omitida: ya hay una revisión en curso.')
     return { sent: 0, total: 0, skipped: 'running' }
   }
-  const initialJids = loadCfg().targetJids || []
-  let autoDlEnabled = false
-  try { autoDlEnabled = globalThis.__crAutoDlIsEnabled?.() === true } catch {}
-
-  if (!activeConn && initialJids.length > 0) {
+  if (!isSockReady(activeSock)) {
     if (manual) console.log('[CR-Notify] Revisión manual omitida: WhatsApp aún no está listo.')
     return { sent: 0, total: 0, skipped: 'disconnected' }
   }
-  if (!initialJids.length && !autoDlEnabled) {
+  const initialJids = loadCfg().targetJids || []
+  if (!initialJids.length) {
     if (manual) console.log('[CR-Notify] Revisión manual omitida: no hay destinos configurados.')
     return { sent: 0, total: 0, skipped: 'no_targets' }
   }
-
   console.log(`[CR-Notify] Revisión ${manual ? 'manual' : 'programada'} iniciada | Destinos: ${initialJids.length}`)
-  cronRunning = true
+  runtime.cronRunning = true
   const cycleStartedAt = Date.now()
-  _stats.lastCheckAt = cycleStartedAt
-  const deep = manual || (cycleStartedAt - (_stats.lastDeepScanAt || 0) >= DEEP_SCAN_INTERVAL_MS)
-
+  runtime.stats.lastCheckAt = cycleStartedAt
   try {
-    return await withGlobalLock(async () => {
-      const notifications = await fetchNewEpisodes(deep)
-      if (deep) _stats.lastDeepScanAt = cycleStartedAt
-      const detectMs = Date.now() - cycleStartedAt
-      _stats.lastSuccessAt = Date.now()
-      _stats.lastError = null
-      _stats.lastErrorAt = 0
-      _stats.consecutiveErrors = 0
-      _stats.consecutiveRateLimits = 0
-
-      // Se guarda si AutoDL aceptó cada episodio: en modo solo-AutoDL solo se
-      // marca visto lo aceptado (o ya gestionado); lo rechazado por cola llena
-      // queda sin marcar para reintentarlo cuando haya hueco.
-      const autoDlAccepted = new Map()
-      if (typeof globalThis.__crAutoDlEnqueue === 'function') {
-        for (const notification of notifications) {
-          // Además de episodios nuevos, se encolan los avisos de pistas con
-          // subtítulos en español nuevos: un episodio ya visto que nunca se
-          // descargó se baja cuando le llegan los subs.
-          const isSpanishSubs = notification.type === 'tracks' && notification.spanishSubsAdded === true
-          if (notification.type !== 'episode' && !isSpanishSubs) continue
-          try { autoDlAccepted.set(notification.key, globalThis.__crAutoDlEnqueue(notification) === true) }
-          catch (err) { console.error(`[CR-Notify] Hook AutoDL: ${err?.message || err}`); autoDlAccepted.set(notification.key, false) }
-        }
-      }
+    return await withLock(async () => {
+      const deepScan = manual || (Date.now() - (runtime.stats.lastDeepScanAt || 0) >= DEEP_SCAN_INTERVAL_MS)
+      const notifications = await fetchNew({ deepScan })
+      const detectedAt = Date.now()
+      const detectMs = detectedAt - cycleStartedAt
+      runtime.stats.lastSuccessAt = detectedAt
+      runtime.stats.lastError = null
+      runtime.stats.consecutiveErrors = 0
+      runtime.stats.consecutiveRateLimits = 0
+      if (deepScan) runtime.stats.lastDeepScanAt = detectedAt
 
       if (!notifications.length) {
-        _stats.lastCycleMs = detectMs
+        runtime.stats.lastCycleMs = detectMs
         console.log(`[CR-Notify] Revisión sin novedades en ${detectMs}ms.`)
         return { sent: 0, total: 0, skipped: null, detectMs, totalMs: detectMs }
-      }
-
-      // Modo solo-AutoDL: marcar como vistos para no re-encolar cada 10 segundos.
-      // Excepción: si AutoDL rechazó el episodio con la cola llena (50), queda
-      // sin marcar para que el siguiente ciclo lo reintente cuando se libere un lugar;
-      // si se marcara visto, ese episodio se perdería (solo se recuperaría con /cr -test).
-      if (!initialJids.length) {
-        let queueFull = false
-        try {
-          const q = JSON.parse(readFileSync(join(TMP_DIR, 'crunchyroll-autodl.json'), 'utf-8'))
-          queueFull = Array.isArray(q) && q.length >= 50 // MAX_QUEUE en Crunchy-automatic.js
-        } catch {}
-        for (const notification of notifications) {
-          // Si la cola está llena, tampoco se confirman los subs en español:
-          // así el aviso vuelve a dispararse cuando se libere un hueco.
-          const isSpanishSubs = notification.type === 'tracks' && notification.spanishSubsAdded === true
-          if ((notification.type === 'episode' || isSpanishSubs) && autoDlAccepted.get(notification.key) === false && queueFull) continue
-          commitNotificationState(notification)
-        }
-        _stats.lastCycleMs = detectMs
-        return { sent: 0, total: notifications.length, skipped: 'no_targets', detectMs, totalMs: detectMs }
       }
 
       const pending = loadPending()
       let sent = 0
       let partial = 0
+
       for (let notifIndex = 0; notifIndex < notifications.length; notifIndex++) {
         const notification = notifications[notifIndex]
         const currentJids = loadCfg().targetJids || []
         if (!currentJids.length) break
 
-        const ep = notification.episode
-        const caption = formatCaption(ep, notification)
+        const episode = notification.episode
         const existingPending = pending[notification.key] || {
-          deliveredJids: [], attempts: 0, firstFailedAt: 0, lastAttemptAt: 0,
-        }
-        if (Number(existingPending.nextAttemptAt) > Date.now()) {
-          partial++
-          continue
+          deliveredJids: [],
+          attempts: 0,
+          firstFailedAt: 0,
+          lastAttemptAt: 0,
         }
         const deliveredSet = new Set(Array.isArray(existingPending.deliveredJids) ? existingPending.deliveredJids : [])
-        const remainingJids = currentJids.filter(jid => !deliveredSet.has(jid))
+        const remainingJids = currentJids.filter((jid) => !deliveredSet.has(jid))
 
-        for (let i = 0; i < remainingJids.length; i++) {
-          const jid = remainingJids[i]
+        if (remainingJids.length) {
+          const payload = await prepareEpisodePayload(episode, notification)
+          const deliverStartedAt = Date.now()
+          let sentNow = 0
           try {
-            await sendItem(activeConn, jid, ep, null, caption)
-            deliveredSet.add(jid)
-            if (i < remainingJids.length - 1) {
-              pending[notification.key] = {
-                deliveredJids: [...deliveredSet],
-                attempts: existingPending.attempts || 0,
-                firstFailedAt: existingPending.firstFailedAt || Date.now(),
-                lastAttemptAt: Date.now(),
+            for (let i = 0; i < remainingJids.length; i++) {
+              const jid = remainingJids[i]
+              const liveSock = getSock(activeSock)
+              try {
+                if (!isSockReady(liveSock)) throw new Error('Sesión de WhatsApp desconectada')
+                await deliverPayload(liveSock, jid, payload)
+                deliveredSet.add(jid)
+                sentNow++
+                // Persistir el progreso una vez por tanda (no entre cada mensaje) y al final,
+                // para no gastar E/S síncrona entre envíos. El reintento queda cubierto igual.
+                if (i === remainingJids.length - 1) {
+                  pending[notification.key] = {
+                    deliveredJids: [...deliveredSet],
+                    attempts: existingPending.attempts || 0,
+                    firstFailedAt: existingPending.firstFailedAt || Date.now(),
+                    lastAttemptAt: Date.now(),
+                  }
+                  savePending(pending)
+                  if (SEND_JID_DELAY_MS) await delay(SEND_JID_DELAY_MS)
+                }
+              } catch (error) {
+                console.error(`[CR-Notify] Error enviando ${episode.id} a ${jid}:`, error.message)
               }
-              savePending(pending)
-              if (SEND_JID_DELAY_MS > 0) await delay(SEND_JID_DELAY_MS)
             }
-          } catch (err) {
-            console.error(`[CR-Notify] Error enviando ${ep.id} a ${jid}: ${err.message}`)
+          } finally {
+            payload.cleanup()
           }
+          const deliverMs = Date.now() - deliverStartedAt
+          const ageLabel = episode.airTime > 0 ? formatAgeMs(Math.max(0, detectedAt - episode.airTime)) : '—'
+          console.log(`[CR-Notify] Envío ${episode.id} (${episode.series} Ep. ${episode.epNum}) | edad API: ${ageLabel} | prep: ${payload.prepMs}ms | envío (${sentNow}/${remainingJids.length}): ${deliverMs}ms`)
         }
 
-        const failedJids = currentJids.filter(jid => !deliveredSet.has(jid))
+        const failedJids = currentJids.filter((jid) => !deliveredSet.has(jid))
         if (failedJids.length === 0) {
           commitNotificationState(notification)
           if (pending[notification.key]) {
@@ -1948,470 +1879,566 @@ async function checkAndSend(conn, manual = false) {
           }
           sent++
         } else {
-          const anyDelivered = currentJids.some(jid => deliveredSet.has(jid))
+          const anyDelivered = currentJids.some((jid) => deliveredSet.has(jid))
           const attempts = (existingPending.attempts || 0) + 1
           const maxAttempts = anyDelivered ? MAX_DELIVERY_ATTEMPTS : MAX_ALL_FAILED_ATTEMPTS
-          const nextAttemptAt = attempts >= maxAttempts ? Date.now() + 5 * 60_000 : undefined
-          if (nextAttemptAt) {
-            console.warn(`[CR-Notify] ${ep.id} sigue pendiente tras ${attempts} intentos; próximo reintento en 5 min para: ${failedJids.join(', ')}`)
+          if (attempts >= maxAttempts) {
+            console.warn(`[CR-Notify] Descartando reintentos de ${episode.id} tras ${attempts} intentos; falló en: ${failedJids.join(', ')}`)
+            commitNotificationState(notification)
+            delete pending[notification.key]
+            savePending(pending)
+            if (anyDelivered) sent++
+          } else {
+            pending[notification.key] = {
+              deliveredJids: [...deliveredSet],
+              attempts,
+              firstFailedAt: existingPending.firstFailedAt || Date.now(),
+              lastAttemptAt: Date.now(),
+            }
+            savePending(pending)
+            partial++
           }
-          pending[notification.key] = {
-            deliveredJids: [...deliveredSet],
-            attempts,
-            firstFailedAt: existingPending.firstFailedAt || Date.now(),
-            lastAttemptAt: Date.now(),
-            ...(nextAttemptAt ? { nextAttemptAt } : {}),
-          }
-          savePending(pending)
-          partial++
         }
-        if (SEND_DELAY_MS > 0 && notifIndex < notifications.length - 1) await delay(SEND_DELAY_MS)
+        if (SEND_DELAY_MS && notifIndex < notifications.length - 1) await delay(SEND_DELAY_MS)
       }
 
       const totalMs = Date.now() - cycleStartedAt
-      _stats.lastCycleMs = totalMs
-      console.log(`[CR-Notify] ${sent}/${notifications.length} notificación(es) completadas en ${totalMs}ms (detección: ${detectMs}ms)${partial ? ` (${partial} con reintento pendiente)` : ''}.`)
+      const sendTotalMs = totalMs - detectMs
+      runtime.stats.lastCycleMs = totalMs
+      console.log(`[CR-Notify] ${sent}/${notifications.length} notificación(es) completadas en ${totalMs}ms (detección: ${detectMs}ms, envío: ${sendTotalMs}ms)${partial ? ` (${partial} con reintento pendiente)` : ''}.`)
       return { sent, total: notifications.length, partial, skipped: null, detectMs, totalMs }
     })
   } finally {
-    cronRunning = false
+    runtime.cronRunning = false
   }
 }
 
-function stopCron() {
-  cronGen++
-  if (cronTimer) { clearTimeout(cronTimer); cronTimer = null }
+function stripJidBase(jid) {
+  return String(jid || '').split('@')[0].split(':')[0]
 }
 
-function formatIntervalMs(ms) {
-  return ms < 60_000 ? `${Math.round(ms / 1000)} s` : `${+(ms / 60_000).toFixed(2)} min`
+function isNewsletterJid(jid) {
+  return typeof jid === 'string' && /^[A-Za-z0-9._-]+@newsletter$/i.test(jid)
 }
 
-const MIN_CRON_INTERVAL_MINUTES = 10 / 60
-
-function getCronIntervalMs() {
-  const cfg = loadCfg()
-  const rawMinutes = process.env.CR_MINUTES || cfg.minutes || MIN_CRON_INTERVAL_MINUTES
-  const parsedMinutes = Number(rawMinutes)
-  const minutes = Number.isFinite(parsedMinutes) && parsedMinutes > 0
-    ? Math.max(MIN_CRON_INTERVAL_MINUTES, parsedMinutes)
-    : MIN_CRON_INTERVAL_MINUTES
-  return minutes * 60_000
-}
-
-function nextCronWaitMs({ intervalMs, startedAt, skippedReason, rateLimited, consecutiveRateLimits }) {
-  let nextWaitMs = skippedReason === 'disconnected'
-    ? Math.min(intervalMs, 15_000)
-    : Math.max(1_000, intervalMs - (Date.now() - startedAt))
-  if (rateLimited) {
-    const backoffMs = Math.min(10 * 60_000, 60_000 * 2 ** Math.min((consecutiveRateLimits || 1) - 1, 3))
-    const cooldownMs = Math.max(0, _rateLimitUntil - Date.now())
-    nextWaitMs = Math.max(nextWaitMs, backoffMs, cooldownMs)
+async function isChannelAdmin(sock, jid) {
+  if (!isNewsletterJid(jid) || typeof sock?.newsletterMetadata !== 'function') return false
+  try {
+    const metadata = await sock.newsletterMetadata('jid', jid)
+    const role = String(
+      metadata?.viewer_metadata?.role
+      ?? metadata?.viewerMetadata?.role
+      ?? metadata?.role
+      ?? ''
+    ).trim().toUpperCase()
+    return role === 'OWNER' || role === 'ADMIN'
+  } catch {
+    return false
   }
-  return nextWaitMs
 }
 
-function startHealthCheck() {
-  if (healthTimer) return
-  healthTimer = setInterval(async () => {
+async function canManageGroup(msg, sock, isOwner) {
+  if (isOwner) return true
+  if (isNewsletterJid(msg.chat)) return isChannelAdmin(sock, msg.chat)
+  if (!msg.isGroup) return false
+  return sock.groupMetadata(msg.chat).then((metadata) => {
+    const sender = stripJidBase(msg.sender)
+    return metadata?.participants?.some((participant) => {
+      const ids = [participant.id, participant.lid, participant.phoneNumber].filter(Boolean).map(stripJidBase)
+      return ids.includes(sender) && ['admin', 'superadmin'].includes(participant.admin)
+    })
+  }).catch(() => false)
+}
+
+function parseNewsletterTarget(raw) {
+  const value = String(raw || '').trim()
+  if (isNewsletterJid(value)) return { type: 'jid', key: `${value.slice(0, value.lastIndexOf('@'))}@newsletter` }
+  if (/^\d+$/.test(value)) return { type: 'jid', key: `${value}@newsletter` }
+  let url
+  try {
+    url = new URL(/^https?:\/\//i.test(value) ? value : `https://${value}`)
+  } catch {
+    return null
+  }
+  if (!['whatsapp.com', 'www.whatsapp.com', 'wa.me', 'www.wa.me'].includes(url.hostname.toLowerCase())) return null
+  const parts = url.pathname.split('/').filter(Boolean)
+  if (parts.length !== 2 || parts[0].toLowerCase() !== 'channel') return null
+  let invite
+  try { invite = decodeURIComponent(parts[1]) } catch { return null }
+  return /^[A-Za-z0-9_-]+$/.test(invite) ? { type: 'invite', key: invite } : null
+}
+
+async function resolveNewsletterTarget(sock, raw) {
+  const target = parseNewsletterTarget(raw)
+  if (!target) throw new Error('Usa un ID numérico, un JID @newsletter o un enlace whatsapp.com/channel/... o wa.me/channel/...')
+  if (typeof sock.newsletterMetadata !== 'function') {
+    throw new Error('Esta sesión de Baileys no ofrece newsletterMetadata; actualiza Baileys para registrar canales.')
+  }
+  const metadata = await sock.newsletterMetadata(target.type, target.key)
+  const jid = metadata?.id || (target.type === 'jid' ? target.key : '')
+  if (!isNewsletterJid(jid)) throw new Error('No pude resolver ese canal de WhatsApp.')
+  const rawName = metadata?.name || metadata?.thread_metadata?.name?.text || metadata?.thread_metadata?.name || ''
+  return { jid: `${jid.slice(0, jid.lastIndexOf('@'))}@newsletter`, name: String(rawName).trim() }
+}
+
+function usage(command = 'crnotify') {
+  return `Uso: ${getPrefix()}${command} [1-50]`
+}
+
+function parseNotifyLimit(args) {
+  const raw = args?.[0]
+  if (raw === undefined) return 1
+  if (!/^\d+$/.test(String(raw).trim())) return null
+  const parsed = Number(raw)
+  return Number.isInteger(parsed) && parsed >= 1 ? Math.min(50, parsed) : null
+}
+
+async function runLogin({ msg, sock, args, isOwner }) {
+  if (!isOwner) return msg.reply('⛔ Solo el dueño puede iniciar sesión en Crunchyroll.')
+  if (msg.isGroup || isNewsletterJid(msg.chat)) return msg.reply(`⛔ Usa ${getPrefix()}crlogin únicamente por privado.`)
+  const first = args[0]
+  const password = args.slice(1).join(' ')
+  const usageText = `💡 Uso: ${getPrefix()}crlogin correo contraseña\nO: ${getPrefix()}crlogin etp_rt`
+  if (!first) return msg.reply(usageText)
+  const tokenLogin = !password
+  if (tokenLogin && (first.includes('@') || !/^[A-Za-z0-9._~-]{8,256}$/.test(first))) return msg.reply(usageText)
+  await msg.delete?.().catch(() => {})
+  try {
+    if (tokenLogin) await loginWithEtpRt(first)
+    else await loginWithAccount(first, password)
+    updateCfg((cfg) => { cfg.cronDisabled = false })
+    startCron(sock)
+    await sock.sendMessage(msg.chat, {
+      text: `✅ Sesión iniciada en Crunchyroll (${tokenLogin ? 'modo web etp_rt' : 'cuenta TV'}). El cron quedó activo.`,
+    })
+  } catch (error) {
+    console.error('[CR-Notify] Login:', error.message)
+    await sock.sendMessage(msg.chat, { text: `❎ No se pudo iniciar sesión en Crunchyroll: ${error.message}` })
+  }
+}
+
+async function runLogout({ msg, isOwner }) {
+  if (!isOwner) return msg.reply('⛔ Solo el dueño.')
+  const cfg = updateCfg((draft) => {
+    for (const key of ['accessToken', 'refreshToken', 'tokenExp', 'accountId', 'loggedIn', 'authMode', 'etpRt']) delete draft[key]
+  })
+  runtime.accountToken = null
+  runtime.accountTokenExp = 0
+  await msg.reply(`🔒 Sesión cerrada. Se conservaron ${cfg.targetJids.length} destino(s). El cron continuará en modo anónimo.`)
+}
+
+async function runSet({ msg, sock, isOwner }) {
+  const isChannel = isNewsletterJid(msg.chat)
+  if (!(await canManageGroup(msg, sock, isOwner))) {
+    return msg.reply(isChannel
+      ? '⛔ Solo el dueño o un administrador del canal puede usar este comando.'
+      : '⛔ Solo un administrador del grupo o el dueño puede usar este comando.')
+  }
+  const cfg = updateCfg((draft) => {
+    if (!draft.targetJids.includes(msg.chat)) draft.targetJids.push(msg.chat)
+    draft.cronDisabled = false
+  })
+  startCron(sock)
+  return msg.reply(`✅ ${isChannel ? 'Canal' : 'Grupo'} añadido al notificador. Total de destinos: ${cfg.targetJids.length}`)
+}
+
+async function runRemove({ msg, sock, isOwner }) {
+  const isChannel = isNewsletterJid(msg.chat)
+  if (!(await canManageGroup(msg, sock, isOwner))) {
+    return msg.reply(isChannel
+      ? '⛔ Solo el dueño o un administrador del canal puede usar este comando.'
+      : '⛔ Solo un administrador del grupo o el dueño puede usar este comando.')
+  }
+  let removed = false
+  const cfg = updateCfg((draft) => {
+    const before = draft.targetJids.length
+    draft.targetJids = draft.targetJids.filter((jid) => jid !== msg.chat)
+    removed = draft.targetJids.length < before
+  })
+  const label = isChannel ? 'canal' : 'grupo'
+  return msg.reply(!removed ? `⚠️ Este ${label} no estaba configurado.` : `🗑️ ${isChannel ? 'Canal' : 'Grupo'} eliminado. Quedan: ${cfg.targetJids.length}`)
+}
+
+async function runChannelAdd({ msg, sock, args, isOwner }) {
+  const allowed = isOwner || (isNewsletterJid(msg.chat) && await isChannelAdmin(sock, msg.chat))
+  if (!allowed) return msg.reply('⛔ Solo el dueño puede añadir canales.')
+  let inputs = (args || []).flatMap((value) => String(value).split(',').map((item) => item.trim()).filter(Boolean))
+  if (!inputs.length && isNewsletterJid(msg.chat)) inputs = [msg.chat]
+  if (!inputs.length) return msg.reply(`Uso: ${getPrefix()}crchanadd <ID, JID @newsletter o enlace de canal> [...]`)
+
+  const results = []
+  const toAdd = []
+  const existing = new Set(loadCfg().targetJids)
+  for (const input of inputs) {
     try {
-      await crFetch('/content/v2/discover/browse', { count: '1', type: 'episode', locale: 'es-419' }, CR_BETA, BROWSE_TIMEOUT_MS)
-    } catch (err) {
-      if (err?.status === 429) return
-      console.log(`[CR-Notify] Health-check detectó sesión caducada (${err.message}). Renovando credenciales...`)
-      _credCache.exp = 0
-      _cookiesExp = 0
-      try {
-        await refreshCredentials(true)
-        await preLogin(true)
-      } catch (e) {
-        console.error('[CR-Notify] Refresh en health-check falló:', e.message)
+      const { jid, name } = await resolveNewsletterTarget(sock, input)
+      if (existing.has(jid)) {
+        results.push(`ℹ️ ${name || jid}: ya estaba configurado.`)
+        continue
       }
+      existing.add(jid)
+      toAdd.push(jid)
+      results.push(`✅ ${name ? `${name} — ` : ''}${jid} añadido.`)
+    } catch (error) {
+      results.push(`❌ ${input}: ${error.message}`)
     }
-  }, HEALTH_INTERVAL_MS)
-  healthTimer.unref?.()
-}
-function stopHealthCheck() {
-  if (healthTimer) { clearInterval(healthTimer); healthTimer = null }
-}
-
-function startCron(conn) {
-  if (conn) {
-    storedConn = conn
-    global.crConn = conn
   }
-  stopCron()
-  const gen = cronGen
-
-  const cfg = loadCfg()
-  if (cfg.cronDisabled) {
-    console.log('[CR-Notify] Cron deshabilitado por configuración (usa .crstart para reactivar).')
-    return
-  }
-
-  const intervalMs = getCronIntervalMs()
-  const schedule = (waitMs) => {
-    if (gen !== cronGen) return
-    const timer = setTimeout(async () => {
-      if (gen !== cronGen) return
-      const startedAt = Date.now()
-      let rateLimited = false
-      let skippedReason = null
-      try {
-        const result = await checkAndSend(getConn(), false)
-        skippedReason = result?.skipped || null
-      } catch (err) {
-        rateLimited = err?.status === 429 || /HTTP 429|rate-limit/i.test(err?.message || '')
-        _stats.lastError = err.message
-        _stats.lastErrorAt = Date.now()
-        _stats.consecutiveErrors++
-        if (rateLimited) _stats.consecutiveRateLimits++
-        console.error('[CR-Notify] Cron:', err.message)
-      }
-      if (gen !== cronGen) return
-      const nextWaitMs = nextCronWaitMs({
-        intervalMs,
-        startedAt,
-        skippedReason,
-        rateLimited,
-        consecutiveRateLimits: _stats.consecutiveRateLimits,
-      })
-      if (rateLimited) {
-        console.warn(`[CR-Notify] Rate limit (429); pausando ${Math.round(nextWaitMs / 1000)}s antes de reintentar.`)
-      }
-      schedule(nextWaitMs)
-    }, waitMs)
-    cronTimer = timer
-    timer.unref?.()
-  }
-  schedule(intervalMs)
-
-  const jids = cfg.targetJids || []
-  console.log(`[CR-Notify] Cron activo → cada ${formatIntervalMs(intervalMs)} | ${jids.length} grupo(s) configurado(s)`)
-}
-
-let handler = async (m, { conn, command, args, isOwner, isAdmin }) => {
-  if (conn) {
-    storedConn = conn
-    global.crConn = conn
-  }
-  if (!cronTimer) {
-    const cfg0 = loadCfg()
-    if (!cfg0.cronDisabled) startCron(conn)
-  }
-  const canManageGroup = isOwner || isAdmin
-
-  if (command === 'crlogin') {
-    if (!isOwner) return conn.sendMessage(m.chat, { text: '⛔ Solo el dueño.' }, { quoted: m })
-    if (m.isGroup) {
-      return conn.sendMessage(m.chat, { text: '⛔ Por seguridad, usa *.crlogin* solo por privado.' }, { quoted: m })
-    }
-    const firstArg = args[0] || ''
-    const restArgs = args.slice(1).join(' ')
-    const etpRtCandidate = extractEtpRtToken(args.join(' '))
-    if (!etpRtCandidate && (!firstArg || !restArgs)) {
-      return conn.sendMessage(m.chat, {
-        text: '💡 Uso:\n• *.crlogin <etp_rt>* _(cookie `etp_rt` del navegador, recomendado)_\n• *.crlogin email contraseña*',
-      }, { quoted: m })
-    }
-    await conn.sendMessage(m.chat, { text: '🔐 Conectando con Crunchyroll...' }, { quoted: m })
-    try {
-      await loginWithAccount(etpRtCandidate || firstArg, etpRtCandidate ? '' : restArgs)
-      const cfg = loadCfg()
+  if (toAdd.length) {
+    updateCfg((cfg) => {
+      cfg.targetJids.push(...toAdd)
       cfg.cronDisabled = false
-      saveCfg(cfg)
-      startHealthCheck()
-      startCron(conn)
-      return conn.sendMessage(m.chat, {
-        text: `✅ *Login exitoso*\n👤 Cuenta real activa (${cfg.authGrantMode === 'etp_rt_cookie' ? 'token etp_rt' : 'credenciales'})\n🎯 Grupos: ${cfg.targetJids.length}\n🔄 Monitor cada ${formatIntervalMs(getCronIntervalMs())}\n🔁 Refresh automático habilitado`,
-      }, { quoted: m })
-    } catch (e) { return conn.sendMessage(m.chat, { text: `❌ *Auth fallida*\n${e.message}` }, { quoted: m }) }
+    })
+    startCron(sock)
   }
+  return msg.reply(`📢 Canales procesados:\n${results.join('\n')}\n\nLa cuenta de WhatsApp conectada debe ser administradora del canal para publicar.`)
+}
 
-  if (command === 'crlogout') {
-    if (!isOwner) return conn.sendMessage(m.chat, { text: '⛔ Solo el dueño.' }, { quoted: m })
-    const cfg = loadCfg()
-    delete cfg.accessToken; delete cfg.refreshToken; delete cfg.tokenExp
-    delete cfg.accountId; delete cfg.loggedIn; delete cfg.authGrantMode
-    saveCfg(cfg)
-    _token = null; _tokenExp = 0; _tokenPromise = null
-    return conn.sendMessage(m.chat, {
-      text: `🔒 Sesión cerrada. Grupos conservados (${cfg.targetJids.length}).\nEl cron continúa en modo anónimo.`,
-    }, { quoted: m })
-  }
+async function runChannelRemove({ msg, sock, args, isOwner }) {
+  const allowed = isOwner || (isNewsletterJid(msg.chat) && await isChannelAdmin(sock, msg.chat))
+  if (!allowed) return msg.reply('⛔ Solo el dueño puede quitar canales.')
+  let inputs = (args || []).flatMap((value) => String(value).split(',').map((item) => item.trim()).filter(Boolean))
+  if (!inputs.length && isNewsletterJid(msg.chat)) inputs = [msg.chat]
+  if (!inputs.length) return msg.reply(`Uso: ${getPrefix()}crchanrem <ID, JID @newsletter o enlace de canal> [...]`)
 
-  if (command === 'crset') {
-    if (!canManageGroup) return conn.sendMessage(m.chat, { text: '⛔ Solo administradores del grupo o el dueño.' }, { quoted: m })
-    const cfg = loadCfg()
-    if (cfg.targetJids.includes(m.chat)) {
-      return conn.sendMessage(m.chat, { text: `ℹ️ Este chat ya está en la lista.\n📋 Grupos: *${cfg.targetJids.length}*` }, { quoted: m })
-    }
-    cfg.targetJids.push(m.chat)
-    saveCfg(cfg)
-    return conn.sendMessage(m.chat, {
-      text: `✅ *Grupo añadido al notificador*\n\`${m.chat}\`\n\n📋 Total grupos: *${cfg.targetJids.length}*`,
-    }, { quoted: m })
-  }
-
-  if (command === 'crrem') {
-    if (!canManageGroup) return conn.sendMessage(m.chat, { text: '⛔ Solo administradores del grupo o el dueño.' }, { quoted: m })
-    const cfg = loadCfg()
-    const before = cfg.targetJids.length
-    cfg.targetJids = cfg.targetJids.filter(j => j !== m.chat)
-    saveCfg(cfg)
-    return conn.sendMessage(m.chat, {
-      text: before !== cfg.targetJids.length
-        ? `🗑️ *Grupo eliminado del notificador*\n\`${m.chat}\`\n📋 Quedan: *${cfg.targetJids.length}*`
-        : `⚠️ Este chat no estaba en la lista.`,
-    }, { quoted: m })
-  }
-
-  if (command === 'crstatus') {
-    const cfg = loadCfg()
-    const mins = formatIntervalMs(getCronIntervalMs())
-    const seen = loadSeen()
-    const exp = cfg.tokenExp ? new Date(cfg.tokenExp).toLocaleTimeString('es-MX', { timeZone: 'America/Mexico_City' }) : '—'
-    const gruposList = cfg.targetJids.length
-      ? cfg.targetJids.map((j, i) => `  ${i + 1}. \`${j}\``).join('\n')
-      : '  _Ninguno — usa .crset_'
-    const authRotated = _credCache.source !== 'fallback' ? `✅ ${_credCache.source}` : '✅ v3.81.0 integrada'
-    const lastOk = _stats.lastSuccessAt
-      ? `${new Date(_stats.lastSuccessAt).toLocaleTimeString('es-MX', { timeZone: 'America/Mexico_City' })}${_stats.lastCycleMs ? ` (${_stats.lastCycleMs}ms, ${_stats.lastPagesFetched || 0} pág.)` : ''}`
-      : '—'
-    const lastDeep = _stats.lastDeepScanAt
-      ? new Date(_stats.lastDeepScanAt).toLocaleTimeString('es-MX', { timeZone: 'America/Mexico_City' })
-      : '—'
-    const lastErrorLine = _stats.lastError
-      ? `⚠️ Último error: *${_stats.lastError}* (${_stats.lastErrorAt ? new Date(_stats.lastErrorAt).toLocaleTimeString('es-MX', { timeZone: 'America/Mexico_City' }) : '—'})\n`
-      : ''
-    const cooldownSec = Math.max(0, Math.ceil((_rateLimitUntil - Date.now()) / 1000))
-    const rateLimitLine = cooldownSec > 0 ? `🚦 Pausa 429 activa: *${cooldownSec}s*\n` : ''
-    const trackCount = Object.keys(loadTrackState()).length
-    const pendingCount = Object.keys(loadPending()).length
-    let autoDlLine = ''
+  const results = []
+  const toRemove = new Set()
+  const existing = new Set(loadCfg().targetJids)
+  for (const input of inputs) {
     try {
-      const queueRaw = readFileSync(join(TMP_DIR, 'crunchyroll-autodl.json'), 'utf-8')
-      const queueData = JSON.parse(queueRaw)
-      const queueCount = Array.isArray(queueData) ? queueData.length : 0
-      autoDlLine = `📥 Auto-descarga: *${cfg.autoDl === false ? 'OFF ⏸️' : 'ON ✅'}* (cola: ${queueCount}, grupos: ${(cfg.autoDlJids || []).length})\n`
-    } catch { autoDlLine = `📥 Auto-descarga: *${cfg.autoDl === false ? 'OFF ⏸️' : 'ON ✅'}* (cola: 0, grupos: ${(cfg.autoDlJids || []).length})\n` }
-    return conn.sendMessage(m.chat, {
-      text: `📊 *CR-Notify Status*\n\n` +
-            `🔑 Modo: *${cfg.loggedIn ? '👤 Cuenta real ✅' : '👻 Anónimo'}*\n` +
-            `⏳ Token expira: *${exp}*\n` +
-            `🔁 Refresh token: *${cfg.refreshToken ? 'Sí ✅' : 'No ❌'}*\n` +
-            `⏱ Cron: cada *${mins}*\n` +
-            `🔄 Cron activo: *${cronTimer ? 'Sí ✅' : (cfg.cronDisabled ? 'Detenido ⏸️' : 'No ❌')}*\n` +
-            autoDlLine +
-            `🕒 Última revisión OK: *${lastOk}*\n` +
-            `🔍 Último deep scan: *${lastDeep}*\n` +
-            rateLimitLine +
-            lastErrorLine +
-            `💾 IDs caché: *${seen.length}*\n` +
-            `🈯 Episodios con pistas: *${trackCount}/${MAX_TRACKS}*\n` +
-            `📨 Reintentos pendientes: *${pendingCount}*\n` +
-            `🔐 Basic Auth (login): *${authRotated}*\n` +
-            `🔐 Credenciales anón.: *${_credCache.source}* (exp ${_credCache.exp ? new Date(_credCache.exp).toLocaleTimeString('es-MX', { timeZone: 'America/Mexico_City' }) : '—'})\n` +
-            `⚡ Delays: JID ${SEND_JID_DELAY_MS}ms / Ep ${SEND_DELAY_MS}ms\n` +
-            `⚠️ Último aviso fuente: *${_credCache.lastError || 'Ninguno'}*\n\n` +
-            `🎯 *Grupos configurados (${cfg.targetJids.length}):*\n${gruposList}`,
-    }, { quoted: m })
-  }
-
-  if (command === 'crstop') {
-    if (!isOwner) return conn.sendMessage(m.chat, { text: '⛔ Solo el dueño.' }, { quoted: m })
-    const cfg = loadCfg()
-    cfg.cronDisabled = true
-    saveCfg(cfg)
-    stopCron()
-    stopHealthCheck()
-    return conn.sendMessage(m.chat, { text: '🛑 Cron detenido (persistente). Usa *.crstart* para reanudar.' }, { quoted: m })
-  }
-
-  if (command === 'crstart') {
-    if (!isOwner) return conn.sendMessage(m.chat, { text: '⛔ Solo el dueño.' }, { quoted: m })
-    const cfg = loadCfg()
-    cfg.cronDisabled = false
-    saveCfg(cfg)
-    startHealthCheck()
-    startCron(conn)
-    return conn.sendMessage(m.chat, { text: '▶️ Cron reiniciado.' }, { quoted: m })
-  }
-
-  if (command === 'crlist') {
-    if (!isOwner) return conn.sendMessage(m.chat, { text: '⛔ Solo el dueño.' }, { quoted: m })
-    let limit = 1
-    if (args[0] !== undefined) {
-      const parsed = Number(args[0])
-      if (!Number.isFinite(parsed) || parsed < 1 || !Number.isInteger(parsed)) {
-        return conn.sendMessage(m.chat, { text: '💡 Uso: *.crlist <número>* (1-50)\nEj: *.crlist 4*' }, { quoted: m })
+      const target = parseNewsletterTarget(input)
+      if (!target) throw new Error('Usa un ID numérico, un JID @newsletter o un enlace whatsapp.com/channel/... o wa.me/channel/...')
+      const { jid } = target.type === 'jid' ? { jid: target.key } : await resolveNewsletterTarget(sock, input)
+      if (!existing.has(jid) || toRemove.has(jid)) {
+        results.push(`ℹ️ ${jid}: no estaba configurado.`)
+      } else {
+        toRemove.add(jid)
+        results.push(`🗑️ ${jid}: eliminado.`)
       }
-      limit = Math.min(50, parsed)
+    } catch (error) {
+      results.push(`❌ ${input}: ${error.message}`)
     }
-    await conn.sendMessage(m.chat, { text: limit === 1 ? '🔍 Obteniendo el último lanzamiento...' : `🔍 Obteniendo los ${limit} lanzamientos más recientes...` }, { quoted: m })
-    try {
-      await withGlobalLock(async () => {
-        const episodes = await getLatestEpisodes(limit)
-        if (!episodes.length) {
-          await conn.sendMessage(m.chat, { text: '📭 No se encontraron episodios recientes.' }, { quoted: m })
-          return
-        }
-        for (const ep of episodes) {
-          const caption = formatCaption(ep)
-          await sendItem(conn, m.chat, ep, m, caption)
-          if (SEND_DELAY_MS > 0) await delay(SEND_DELAY_MS)
-        }
-      })
-    } catch (err) {
-      await conn.sendMessage(m.chat, { text: `❌ Error: ${err.message}` }, { quoted: m })
-    }
-    return
   }
+  if (toRemove.size) {
+    updateCfg((cfg) => {
+      cfg.targetJids = cfg.targetJids.filter((configured) => !toRemove.has(configured))
+    })
+  }
+  return msg.reply(`📢 Canales procesados:\n${results.join('\n')}`)
+}
 
-  if (command === 'crnotify') {
-    if (!isOwner) return conn.sendMessage(m.chat, { text: '⛔ Solo el dueño.' }, { quoted: m })
+function formatMxDate(ts) {
+  return ts ? new Date(ts).toLocaleString('es-MX', { timeZone: 'America/Mexico_City' }) : '—'
+}
 
-    const rawLimit = args[0]
-    let limit = 1
-    if (rawLimit !== undefined) {
-      const parsed = Number(rawLimit)
-      if (!Number.isFinite(parsed) || parsed < 1 || !Number.isInteger(parsed)) {
-        return conn.sendMessage(m.chat, { text: '💡 Uso: *.crnotify <número>* (1-50)\nEj: *.crnotify 4*' }, { quoted: m })
-      }
-      limit = Math.min(50, parsed)
+async function runStatus({ msg, isOwner }) {
+  if (!isOwner) return msg.reply('⛔ Solo el dueño puede consultar el estado del notificador.')
+  const cfg = loadCfg()
+  const seen = loadSeen()
+  const trackedLanguages = Object.keys(loadTrackState()).length
+  const pendingCount = Object.keys(loadPending()).length
+  const intervalLabel = formatCronInterval(getCronIntervalMs(cfg))
+  const exp = formatMxDate(cfg.tokenExp)
+  const lastOk = formatMxDate(runtime.stats.lastSuccessAt)
+  const lastDuration = runtime.stats.lastCycleMs ? ` (${runtime.stats.lastCycleMs}ms)` : ''
+  const destinations = cfg.targetJids.length
+    ? cfg.targetJids.map((jid, index) => `  ${index + 1}. ${isNewsletterJid(jid) ? 'Canal' : 'Grupo'} — ${jid}`).join('\n')
+    : `  Ninguno — usa ${getPrefix()}crset o ${getPrefix()}crchanadd`
+  const errorLine = runtime.stats.lastError
+    ? `⚠️ Último error: *${runtime.stats.lastError}* (${formatMxDate(runtime.stats.lastErrorAt)})\n`
+    : ''
+  return msg.reply(
+    `📊 *CR-Notify Status*\n\n` +
+    `🔑 Modo: *${cfg.loggedIn ? (cfg.authMode === 'web' ? 'Cuenta real (etp_rt)' : 'Cuenta real') : 'Anónimo'}*\n` +
+    `⏳ Token expira: *${exp}*\n` +
+    `🔁 Refresh token: *${cfg.refreshToken ? 'Sí' : 'No'}*\n` +
+    `⏱️ Cron: cada *${intervalLabel}* (*${getConfiguredNormalPages()}* pág. normal / *${getConfiguredPages()}* pág. profundo)\n` +
+    `🔄 Cron activo: *${runtime.cronTimer ? 'Sí' : (cfg.cronDisabled ? 'Detenido' : 'No')}*\n` +
+    `🕒 Última revisión OK: *${lastOk}*${lastDuration}\n` +
+    errorLine +
+    `💾 Episodios registrados: *${seen.length}/${MAX_SEEN}*\n` +
+    `🈯 Episodios con pistas registradas: *${trackedLanguages}/${MAX_TRACKS}*\n` +
+    `📨 Reintentos pendientes: *${pendingCount}*\n` +
+    `🔐 Credenciales: *${runtime.credentialCache.source}*\n\n` +
+    `🎯 *Destinos configurados (${cfg.targetJids.length}):*\n${destinations}`
+  )
+}
+
+async function runCheck({ msg, sock, isOwner }) {
+  if (!isOwner) return msg.reply('⛔ Solo el dueño.')
+  await msg.react?.('⏳').catch(() => {})
+  try {
+    const result = await checkAndSend(sock, true)
+    if (result.skipped === 'running') {
+      await msg.react?.('ℹ️').catch(() => {})
+      return msg.reply('⏳ Ya hay una revisión en curso. Intenta de nuevo en unos segundos.')
     }
+    if (result.skipped === 'no_targets') {
+      await msg.react?.('⚠️').catch(() => {})
+      return msg.reply(`⚠️ No hay destinos configurados. Usa ${getPrefix()}crset o ${getPrefix()}crchanadd.`)
+    }
+    await msg.react?.('✅').catch(() => {})
+    const timing = Number.isFinite(result.totalMs) ? ` (${result.totalMs}ms)` : ''
+    if (!result.total) return msg.reply(`✅ Revisión profunda completada${timing}: no hay episodios ni pistas nuevas.`)
+    return msg.reply(`✅ Revisión profunda completada${timing}: *${result.sent}/${result.total}* notificación(es) enviadas${result.partial ? ` (${result.partial} en reintento pendiente)` : ''}.`)
+  } catch (error) {
+    console.error('[CR-Notify] Check manual:', error.message)
+    await msg.react?.('❎').catch(() => {})
+    return msg.reply(`❎ Error en la revisión: ${error.message}`)
+  }
+}
 
-    const cfg = loadCfg()
-    const jids = cfg.targetJids.length ? cfg.targetJids : [m.chat]
-    await conn.sendMessage(m.chat, { text: `🔍 Enviando los ${limit} estreno(s) más reciente(s) a ${jids.length} grupo(s)...` }, { quoted: m })
+async function runList({ msg, sock, args, isOwner }) {
+  if (!isOwner) return msg.reply('⛔ Solo el dueño.')
+  const limit = parseNotifyLimit(args)
+  if (limit === null) return msg.reply(usage('crlist'))
+  await msg.react?.('⏳').catch(() => {})
+  try {
+    const episodes = (await fetchLatest({ limit, minPages: 1, maxPages: getConfiguredPages() })).slice(0, limit)
+    if (!episodes.length) return msg.reply('📭 No se encontraron episodios recientes.')
+    for (let i = 0; i < episodes.length; i++) {
+      await sendEpisode(sock, msg.chat, episodes[i], msg)
+      if (SEND_DELAY_MS && i < episodes.length - 1) await delay(SEND_DELAY_MS)
+    }
+    await msg.react?.('✅').catch(() => {})
+  } catch (error) {
+    console.error('[CR-Notify] Lista:', error.message)
+    await msg.react?.('❎').catch(() => {})
+  }
+}
+
+async function runNotify({ msg, sock, args, isOwner }) {
+  if (!isOwner) return msg.reply('⛔ Solo el dueño.')
+  const limit = parseNotifyLimit(args)
+  if (limit === null) return msg.reply(usage())
+  const cfg = loadCfg()
+  const jids = cfg.targetJids.length ? cfg.targetJids : [msg.chat]
+  await msg.react?.('⏳').catch(() => {})
+  try {
+    const episodes = (await fetchLatest({ limit, minPages: 1, maxPages: getConfiguredPages() })).slice(0, limit)
+    if (!episodes.length) return msg.reply('📭 No se encontraron episodios.')
+    // Los episodios se preparan en paralelo (AniList + portada a la vez por episodio).
+    const payloads = await Promise.all(episodes.map((episode) => prepareEpisodePayload(episode)))
+    let failedCount = 0
     try {
-      await withGlobalLock(async () => {
-        const t0 = Date.now()
-        const episodes = await getLatestEpisodes(limit)
-        if (!episodes.length) {
-          await conn.sendMessage(m.chat, { text: '📭 No se encontraron episodios.' }, { quoted: m })
-          return
-        }
-        for (const ep of episodes) {
-          const caption = formatCaption(ep)
-          for (const jid of jids) {
-            try {
-              await sendItem(conn, jid, ep, null, caption)
-              if (SEND_JID_DELAY_MS > 0) await delay(SEND_JID_DELAY_MS)
-            } catch (err) {
-              console.error(`[CR-Notify] Error enviando a ${jid}: ${err.message}`)
-            }
+      for (let epIndex = 0; epIndex < episodes.length; epIndex++) {
+        const payload = payloads[epIndex]
+        try {
+          // Los destinos se envían en tandas cortas en paralelo en vez de uno por uno.
+          for (let i = 0; i < jids.length; i += BROWSE_PARALLEL) {
+            const batch = jids.slice(i, i + BROWSE_PARALLEL)
+            await Promise.all(batch.map(async (jid) => {
+              try {
+                await deliverPayload(sock, jid, payload)
+              } catch (error) {
+                failedCount++
+                console.error(`[CR-Notify] Notify error enviando ${episodes[epIndex].id} a ${jid}:`, error.message)
+              }
+            }))
+            if (i + BROWSE_PARALLEL < jids.length && SEND_JID_DELAY_MS) await delay(SEND_JID_DELAY_MS)
           }
-          if (SEND_DELAY_MS > 0) await delay(SEND_DELAY_MS)
+        } finally {
+          payload.cleanup()
         }
-        await conn.sendMessage(m.chat, { text: `✅ Enviados ${episodes.length} ep(s) en ${((Date.now() - t0) / 1000).toFixed(1)}s` }, { quoted: m })
-      })
-    } catch (err) {
-      await conn.sendMessage(m.chat, { text: `❌ Error: ${err.message}` }, { quoted: m })
-    }
-    return
-  }
-
-  if (command === 'crdiag') {
-    if (!isOwner) return conn.sendMessage(m.chat, { text: '⛔ Solo el dueño.' }, { quoted: m })
-    await conn.sendMessage(m.chat, { text: '🩺 Diagnosticando credenciales...' }, { quoted: m })
-    const lines = []
-    try {
-      await refreshCredentials(true)
-      lines.push(`📡 Fuente activa: *${_credCache.source}*`)
-      lines.push(`🕒 Expira: *${_credCache.exp ? new Date(_credCache.exp).toLocaleString('es-MX') : '—'}*`)
-      if (_credCache.lastError) lines.push(`⚠️ Último aviso de fuente: _${_credCache.lastError}_`)
-      lines.push(`🔑 Basic Anon (primeros 20): \`${BASIC_ANON.slice(0, 20)}...\``)
-      lines.push(`🔐 Basic Auth (login): *${_credCache.source === 'fallback' ? 'integrada v3.81.0 ✅' : 'rotada ✅'}*`)
-      lines.push(`👤 User-Agent: \`${CR_UA.slice(0, 44)}...\``)
-      lines.push(`🔒 HTTP/TLS: *${(await getImpitClient()) ? 'impit (Chrome)' : 'fetch nativo'}*`)
-      lines.push(`🌐 Browse en-US: *${BROWSE_EN_ENABLED ? 'ON ✅' : 'OFF'}*`)
-      lines.push(`🆔 Device ID: \`${DEVICE_ID}\``)
-      lines.push(`🆔 ETP-Anon ID: \`${ANON_ETP_ID.slice(0, 8)}...\``)
-      lines.push(`🍪 Cookies: ${_cookies ? '✅' : '❌'} (TTL ${_cookiesExp ? new Date(_cookiesExp).toLocaleTimeString('es-MX') : '—'})`)
-      const cooldownSec = Math.max(0, Math.ceil((_rateLimitUntil - Date.now()) / 1000))
-      if (cooldownSec > 0) lines.push(`🚦 Pausa 429 activa: *${cooldownSec}s*`)
-      lines.push(`⚡ Delays: JID ${SEND_JID_DELAY_MS}ms / Ep ${SEND_DELAY_MS}ms / Browse ${BROWSE_TIMEOUT_MS}ms`)
-      try {
-        const token = await getAnonToken()
-        lines.push(`✅ Auth anónima: *OK* (token: \`${token.slice(0, 15)}...\`)`)
-      } catch (authErr) {
-        lines.push(`❌ Auth anónima: *FALLÓ* → ${authErr.message}`)
+        if (SEND_DELAY_MS && epIndex < episodes.length - 1) await delay(SEND_DELAY_MS)
       }
-      try {
-        const eps = await fetchBrowseEpisodes(1)
-        lines.push(`📚 API Browse: *OK* (${eps.length} episodios aceptados)`)
-      } catch (browseErr) {
-        lines.push(`❌ API Browse: *FALLÓ* → ${browseErr.message}`)
-      }
-    } catch (e) {
-      lines.push(`❌ Error general: ${e.message}`)
+    } catch (error) {
+      for (const payload of payloads) payload.cleanup()
+      throw error
     }
-    return conn.sendMessage(m.chat, { text: `🩺 *CR-Notify Diagnóstico*\n\n${lines.join('\n')}` }, { quoted: m })
-  }
-
-  if (command === 'crcheck') {
-    if (!isOwner) return conn.sendMessage(m.chat, { text: '⛔ Solo el dueño.' }, { quoted: m })
-    await conn.sendMessage(m.chat, { text: '🔍 Revisión manual en curso...' }, { quoted: m })
-    try {
-      const result = await checkAndSend(conn, true)
-      if (result.skipped === 'running') return conn.sendMessage(m.chat, { text: '⏳ Ya hay una revisión en curso. Intenta de nuevo en unos segundos.' }, { quoted: m })
-      if (result.skipped === 'disconnected') return conn.sendMessage(m.chat, { text: '⚠️ WhatsApp aún no está listo.' }, { quoted: m })
-      if (result.skipped === 'no_targets') return conn.sendMessage(m.chat, { text: '⚠️ No hay destinos configurados. Usa .crset en el grupo.' }, { quoted: m })
-      const timing = Number.isFinite(result.totalMs) ? ` (${result.totalMs}ms)` : ''
-      if (!result.total) return conn.sendMessage(m.chat, { text: `✅ Revisión completada${timing}: no hay episodios ni pistas nuevas.` }, { quoted: m })
-      return conn.sendMessage(m.chat, { text: `✅ Revisión completada${timing}: *${result.sent}/${result.total}* notificación(es) enviadas${result.partial ? ` (${result.partial} en reintento pendiente)` : ''}.` }, { quoted: m })
-    } catch (err) {
-      return conn.sendMessage(m.chat, { text: `❌ Error en la revisión: ${err.message}` }, { quoted: m })
+    await msg.react?.(failedCount ? '⚠️' : '✅').catch(() => {})
+    if (failedCount) {
+      await msg.reply(`⚠️ Envío finalizado con ${failedCount} error(es) en algunos destinos. Revisa los registros.`)
     }
-  }
-
-  if (command === 'crinterval') {
-    if (!isOwner) return conn.sendMessage(m.chat, { text: '⛔ Solo el dueño.' }, { quoted: m })
-    const raw = args[0]
-    if (raw === undefined) {
-      return conn.sendMessage(m.chat, { text: `💡 Uso: *.crinterval <tiempo>*\nEj: *.crinterval 10s* o *.crinterval 5*\n⏱ Intervalo actual: cada *${formatIntervalMs(getCronIntervalMs())}*` }, { quoted: m })
-    }
-    const value = String(raw).trim().toLowerCase()
-    const match = value.match(/^(\d+(?:\.\d+)?)(s|m)?$/)
-    let minutes = NaN
-    if (match) {
-      const n = Number(match[1])
-      minutes = match[2] === 's' ? n / 60 : n
-    }
-    if (!match || !Number.isFinite(minutes) || minutes < MIN_CRON_INTERVAL_MINUTES || minutes > 60) {
-      return conn.sendMessage(m.chat, { text: '⛔ Intervalo no válido. Usa entre 10s y 60 min.\nEj: *.crinterval 10s* o *.crinterval 5*' }, { quoted: m })
-    }
-    const cfg = loadCfg()
-    cfg.minutes = minutes
-    saveCfg(cfg)
-    if (!cfg.cronDisabled) startCron(conn)
-    const envNote = process.env.CR_MINUTES
-      ? '\n⚠️ CR_MINUTES está fijado en el entorno; ese valor manda sobre este ajuste.'
-      : ''
-    return conn.sendMessage(m.chat, { text: `✅ Intervalo actualizado: cada *${formatIntervalMs(minutes * 60_000)}*.${minutes < 5 ? '\n⚠️ Intervalos cortos pueden activar límites (429) de Crunchyroll.' : ''}${envNote}` }, { quoted: m })
+  } catch (error) {
+    console.error('[CR-Notify] Notify:', error.message)
+    await msg.react?.('❎').catch(() => {})
   }
 }
 
-handler.help = ['crlogin <etp_rt|email pass>', 'crlogout', 'crset', 'crrem', 'crstatus', 'crlist [n]', 'crnotify <n>', 'crstop', 'crstart', 'crdiag', 'crcheck', 'crinterval <10s|5>']
-handler.tags = ['anime']
-handler.command = /^(crlogin|crlogout|crset|crrem|crstatus|crlist|crnotify|crstop|crstart|crdiag|crcheck|crinterval)$/i
-
-if (!IS_TEST_CONTEXT) {
-  ;(async () => {
-    const cfg = loadCfg()
-    if (cfg.loggedIn && cfg.accessToken) {
-      _token = cfg.accessToken
-      _tokenExp = cfg.tokenExp || 0
-    }
-    if (!cfg.cronDisabled) {
-      startCron(null)
-      startHealthCheck()
-    }
-    console.log(`[CR-Notify] Auto-inicio | Grupos: ${cfg.targetJids.length} | Modo: ${cfg.loggedIn ? 'Cuenta' : 'Anónimo'} | Cron: ${cfg.cronDisabled ? 'OFF' : 'ON'}`)
-    console.log(`[CR-Notify] Delays → JID: ${SEND_JID_DELAY_MS}ms | Ep: ${SEND_DELAY_MS}ms | Browse: ${BROWSE_TIMEOUT_MS}ms`)
-  })()
+async function runStop({ msg, isOwner }) {
+  if (!isOwner) return msg.reply('⛔ Solo el dueño.')
+  updateCfg((cfg) => { cfg.cronDisabled = true })
+  stopCron()
+  return msg.reply(`🛑 Cron detenido. Usa ${getPrefix()}crstart para reanudarlo.`)
 }
 
-export default handler
-export { getCronIntervalMs, getLatestEpisodes, getSeriesTitle, seasonOfTitle }
+async function runStart({ msg, sock, isOwner }) {
+  if (!isOwner) return msg.reply('⛔ Solo el dueño.')
+  updateCfg((cfg) => { cfg.cronDisabled = false })
+  startCron(sock)
+  return msg.reply('▶️ Cron iniciado.')
+}
+
+async function runInterval({ msg, sock, args, isOwner }) {
+  if (!isOwner) return msg.reply('⛔ Solo el dueño puede cambiar el intervalo global.')
+  const raw = args[0]
+  if (raw === undefined) return msg.reply(`Uso: ${getPrefix()}crinterval <segundos>s (1s-60s) | <minutos>m (1m-60m)`)
+  const value = String(raw).trim().toLowerCase()
+  const intervalMatch = value.match(/^(\d+)(s|m)?$/)
+  if (!intervalMatch) {
+    return msg.reply('⛔ Intervalo no válido. Usa 1s-60s o 1m-60m; también se acepta un número sin sufijo como minutos.')
+  }
+  const amount = Number(intervalMatch[1])
+  const unit = intervalMatch[2]
+  let intervalMs
+  let minutes
+  if (unit === 's') {
+    if (amount < 1 || amount > 60) {
+      return msg.reply('⛔ Intervalo no válido. Usa entre 1s y 60s.')
+    }
+    intervalMs = amount * 1000
+  } else {
+    minutes = amount
+    if (minutes < 1 || minutes > 60) {
+      return msg.reply('⛔ Intervalo no válido. Usa entre 1m y 60m; también puedes indicar solo el número de minutos.')
+    }
+    intervalMs = minutes * 60_000
+  }
+  const cfg = updateCfg((draft) => {
+    if (unit === 's') {
+      draft.intervalMs = intervalMs
+      delete draft.minutes
+    } else {
+      draft.minutes = minutes
+      delete draft.intervalMs
+    }
+  })
+  const intervalLabel = formatCronInterval(intervalMs)
+  if (!cfg.cronDisabled) startCron(sock)
+  const warn = intervalMs < 15_000 ? '\n⚠️ Intervalos menores a 15s pueden activar límites (429) de Crunchyroll.' : ''
+  return msg.reply((cfg.cronDisabled
+    ? `✅ Intervalo guardado: cada ${intervalLabel}. El cron sigue detenido; usa ${getPrefix()}crstart para iniciarlo.`
+    : `✅ Intervalo actualizado: cada ${intervalLabel}.`) + warn)
+}
+
+async function runDiag({ msg, isOwner }) {
+  if (!isOwner) return msg.reply('⛔ Solo el dueño.')
+  await msg.react?.('⏳').catch(() => {})
+  const lines = []
+  try {
+    await refreshCredentials(true)
+    const cfg = loadCfg()
+    lines.push(`📡 Credenciales: *${runtime.credentialCache.source}*${runtime.credentialCache.lastError ? ` (${runtime.credentialCache.lastError})` : ''}`)
+    lines.push(`🔒 HTTP/TLS: *${impit ? 'impit (Chrome)' : 'fetch nativo'}*`)
+    lines.push(`🔐 Basic Auth: *${describeBasicSource(runtime.basicAuth)}*`)
+    lines.push(`🧭 User-Agent: \`${runtime.userAgent.slice(0, 48)}...\``)
+    try {
+      const token = await getAnonToken({ forceRefresh: true })
+      lines.push(`✅ Auth anónima: *OK* (\`${token.slice(0, 12)}...\`)`)
+    } catch (error) {
+      lines.push(`❎ Auth anónima: *FALLÓ* — ${error.message}`)
+    }
+    if (cfg.loggedIn) {
+      try {
+        const accountToken = await getToken()
+        lines.push(`✅ Sesión cuenta (${cfg.authMode || 'tv'}): *OK* (\`${accountToken.slice(0, 12)}...\`)`)
+      } catch (error) {
+        lines.push(`❎ Sesión cuenta: *FALLÓ* — ${error.message}`)
+      }
+    }
+    try {
+      const episodes = await fetchBrowseEpisodes({ maxPages: 2, minPages: 1 })
+      lines.push(`📚 API Browse: *OK* (${episodes.length} episodios aceptados)`)
+    } catch (error) {
+      lines.push(`❎ API Browse: *FALLÓ* — ${error.message}`)
+    }
+  } catch (error) {
+    lines.push(`❎ Error general: ${error.message}`)
+  }
+  await msg.react?.('✅').catch(() => {})
+  return msg.reply(`🩺 *CR-Notify Diagnóstico*\n\n${lines.join('\n')}`)
+}
+
+async function runCommand({ msg, sock, command, args, isOwner }) {
+  runtime.storedSock = sock
+  if (command === 'crlogin') return runLogin({ msg, sock, args, isOwner })
+  if (command === 'crlogout') return runLogout({ msg, isOwner })
+  if (command === 'crset') return runSet({ msg, sock, isOwner })
+  if (command === 'crrem') return runRemove({ msg, sock, isOwner })
+  if (command === 'crchanadd') return runChannelAdd({ msg, sock, args, isOwner })
+  if (command === 'crchanrem') return runChannelRemove({ msg, sock, args, isOwner })
+  if (command === 'crstatus') return runStatus({ msg, isOwner })
+  if (command === 'crcheck') return runCheck({ msg, sock, isOwner })
+  if (command === 'crlist') return runList({ msg, sock, args, isOwner })
+  if (command === 'crnotify') return runNotify({ msg, sock, args, isOwner })
+  if (command === 'crstop') return runStop({ msg, isOwner })
+  if (command === 'crstart') return runStart({ msg, sock, isOwner })
+  if (command === 'crinterval') return runInterval({ msg, sock, args, isOwner })
+  if (command === 'crdiag') return runDiag({ msg, isOwner })
+}
+
+export const __test = {
+  runtime,
+  normalizeLocale,
+  localeFromId,
+  detectAudioLocale,
+  normalizeEpisode,
+  mergeEpisodes,
+  buildSeriesName,
+  detectNotifications,
+  compareNotifications,
+  parseTitle,
+  scoreAnilistCandidate,
+  titleHasSeason,
+  subtitleLine,
+  formatLocale,
+  caption,
+  parseNotifyLimit,
+  parseNewsletterTarget,
+  stripJidBase,
+  canManageGroup,
+  getSock,
+  isSockReady,
+  applyCredentials,
+  applyFallbackCredentials,
+  applyOverrides,
+  refreshCredentials,
+  getAnonToken,
+  getToken,
+  crFetch,
+  fetchBrowseEpisodes,
+  fetchNew,
+  checkAndSend,
+  prepareEpisodePayload,
+  deliverPayload,
+  getConfiguredPages,
+  getConfiguredNormalPages,
+  formatAgeMs,
+  runCommand,
+  hasPendingTrackOrVersionChange,
+  commitNotificationState,
+  loadSeen,
+  saveSeen,
+  loadTrackState,
+  saveTrackState,
+  loadPending,
+  savePending,
+  loadCfg,
+  updateCfg,
+}
+
+export default {
+  command: ['crlogin', 'crlogout', 'crset', 'crrem', 'crchanadd', 'crchanrem', 'crstatus', 'crcheck', 'crlist', 'crnotify', 'crstop', 'crstart', 'crinterval', 'crdiag'],
+  category: 'anime',
+  description: 'Notificador de estrenos de Crunchyroll en grupos y canales de WhatsApp.',
+  run: runCommand,
+}
+
+if (process.env.CR_DISABLE_AUTOSTART !== '1') {
+  console.log('[CR-Notify] Plugin cargado. Esperando la conexión de WhatsApp...')
+  if (runtime.autoStartTimer) clearInterval(runtime.autoStartTimer)
+  runtime.autoStartTimer = setInterval(() => {
+    if (!fs.existsSync(CURRENT_FILE_PATH)) {
+      clearInterval(runtime.autoStartTimer)
+      runtime.autoStartTimer = null
+      return
+    }
+    const sock = getSock()
+    if (sock) {
+      clearInterval(runtime.autoStartTimer)
+      runtime.autoStartTimer = null
+      startCron(sock)
+    }
+  }, 1500)
+  runtime.autoStartTimer.unref?.()
+}

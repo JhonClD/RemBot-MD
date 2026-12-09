@@ -20,7 +20,9 @@ const PENDING_MAX_AGE_MS = 24 * 60 * 60_000
 
 const CR_BASE = 'https://www.crunchyroll.com'
 const CR_BETA = 'https://beta-api.crunchyroll.com'
-const CR_AUTH = `${CR_BASE}/auth/v1/token`
+// Cloudflare desafía www.crunchyroll.com (403 "Just a moment..."); beta-api responde.
+// Probar beta primero en todos los grants de auth, www como respaldo.
+const CR_AUTH_ENDPOINTS = [`${CR_BETA}/auth/v1/token`, `${CR_BASE}/auth/v1/token`]
 const CREDENTIALS_URL = 'https://raw.githubusercontent.com/vitalygashkov/crextractor/refs/heads/main/credentials.tv.json'
 const BASIC_ANON_FALLBACK = 'Basic bmR0aTZicXlqcm9wNXZnZjF0dnU6elpIcS00SEJJVDlDb2FMcnBPREJjRVRCTUNHai1QNlg='
 const BASIC_AUTH_FALLBACK = 'Basic eTJhcnZqYjBoMHJndnRpemxvdnk6SlZWdndkSXBYdnhVLXFJQnZUMU04b1FUcjFxbFFKWDI='
@@ -413,8 +415,36 @@ async function preLogin(force = false) {
   return runtime.preLoginPromise
 }
 
+// POST de auth contra cada endpoint de CR_AUTH_ENDPOINTS (beta primero, www de
+// respaldo). Añade Accept: application/json. Devuelve la primera respuesta OK o
+// una 400/401 con cuerpo JSON (error de credenciales, no del host); si todas
+// fallan, devuelve la última respuesta para que el llamador vea el error real.
+async function postAuthToken({ method = 'POST', headers = {}, body, signal } = {}) {
+  let lastResponse = null
+  let lastError = null
+  for (const endpoint of CR_AUTH_ENDPOINTS) {
+    try {
+      const response = await tlsFetch(endpoint, {
+        method,
+        headers: { Accept: 'application/json', ...headers },
+        body,
+        signal,
+      })
+      lastResponse = response
+      const contentType = String(response.headers?.get?.('content-type') || '').toLowerCase()
+      if (response.ok || ((response.status === 400 || response.status === 401) && contentType.includes('json'))) {
+        return response
+      }
+    } catch (error) {
+      lastError = error
+    }
+  }
+  if (lastResponse) return lastResponse
+  throw lastError || new Error('No se pudo conectar con el servidor de autenticación de Crunchyroll')
+}
+
 async function requestAnonToken(basicHeader, userAgent) {
-  const response = await tlsFetch(CR_AUTH, {
+  const response = await postAuthToken({
     method: 'POST',
     headers: {
       Authorization: basicHeader,
@@ -505,7 +535,7 @@ async function parseJsonResponse(response, label) {
 }
 
 async function loginWithEtpRt(etpRt) {
-  const response = await tlsFetch(CR_AUTH, {
+  const response = await postAuthToken({
     method: 'POST',
     headers: {
       Authorization: WEB_BASIC,
@@ -540,7 +570,7 @@ async function loginWithEtpRt(etpRt) {
 
 async function loginWithAccount(email, password) {
   await preLogin()
-  const response = await tlsFetch(CR_AUTH, {
+  const response = await postAuthToken({
     method: 'POST',
     headers: {
       Authorization: runtime.basicAuth,
@@ -583,7 +613,7 @@ async function loginWithAccount(email, password) {
 
 async function refreshWebToken(cfgSnapshot) {
   if (cfgSnapshot.refreshToken) {
-    const response = await tlsFetch(CR_AUTH, {
+    const response = await postAuthToken({
       method: 'POST',
       headers: {
         Authorization: WEB_BASIC,
@@ -624,7 +654,7 @@ async function refreshAccountToken() {
     if (cfgSnapshot.authMode === 'web') return refreshWebToken(cfgSnapshot)
     if (!cfgSnapshot.refreshToken) throw new Error(`Sin refresh token; usa ${getPrefix()}crlogin nuevamente.`)
     await preLogin()
-    const response = await tlsFetch(CR_AUTH, {
+    const response = await postAuthToken({
       method: 'POST',
       headers: {
         Authorization: runtime.basicAuth,
@@ -681,7 +711,7 @@ function parseRetryAfterMs(response, fallbackMs) {
   return fallbackMs
 }
 
-async function crFetch(endpoint, params = {}, base = CR_BASE, timeoutMs = 20_000) {
+async function crFetch(endpoint, params = {}, base = CR_BETA, timeoutMs = 20_000) {
   const url = new URL(`${base}${endpoint}`)
   for (const [key, value] of Object.entries(params)) url.searchParams.set(key, String(value))
 
@@ -1026,12 +1056,12 @@ async function fetchBrowseEpisodes(options = {}) {
   const browsePage = async (index, start) => {
     const params = { n: BROWSE_PAGE_SIZE, start, sort_by: 'newly_added', type: 'episode', locale: 'es-419' }
     try {
-      return await crFetch('/content/v2/discover/browse', params, CR_BASE, BROWSE_TIMEOUT_MS)
+      return await crFetch('/content/v2/discover/browse', params, CR_BETA, BROWSE_TIMEOUT_MS)
     } catch (error) {
       const retryableHttp = /CR API HTTP (?:400|403|404|405|429|5\d\d)/.test(error.message)
       if (!retryableHttp && !error.isNetworkError) throw error
-      console.warn(`[CR-Notify] Browse principal falló en página ${index + 1}; probando beta: ${error.message}`)
-      return crFetch('/content/v2/discover/browse', params, CR_BETA, BROWSE_TIMEOUT_MS)
+      console.warn(`[CR-Notify] Browse beta falló en página ${index + 1}; probando www: ${error.message}`)
+      return crFetch('/content/v2/discover/browse', params, CR_BASE, BROWSE_TIMEOUT_MS)
     }
   }
 

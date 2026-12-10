@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { prefix as botPrefix } from '#utils'
 
 const CURRENT_FILE_PATH = fileURLToPath(import.meta.url)
-const TMP_DIR = path.resolve('lib/system/tmp/cr-notify')
+const TMP_DIR = path.resolve(process.env.CR_DATA_DIR || 'lib/system/tmp/cr-notify')
 const DB_PATH = path.join(TMP_DIR, 'crunchyroll-seen.json')
 const TRACKS_PATH = path.join(TMP_DIR, 'crunchyroll-tracks.json')
 const PENDING_PATH = path.join(TMP_DIR, 'crunchyroll-pending.json')
@@ -35,10 +35,21 @@ const ENV_BASIC_ANON = (process.env.CR_BASIC_ANON || '').trim()
 const ENV_BASIC_AUTH = (process.env.CR_BASIC_AUTH || '').trim()
 const ENV_USER_AGENT = (process.env.CR_USER_AGENT || '').trim().replace(/[\u0000-\u001f\u007f]/g, '')
 
-const SEND_JID_DELAY_MS = envNum('CR_SEND_JID_DELAY_MS', 150)
-const SEND_DELAY_MS = envNum('CR_SEND_DELAY_MS', 100)
-const BROWSE_PARALLEL = envNum('CR_BROWSE_PARALLEL', 3, 1)
-const BROWSE_TIMEOUT_MS = envNum('CR_BROWSE_TIMEOUT_MS', 20000, 1000)
+const SEND_JID_DELAY_MS = envNum('CR_SEND_JID_DELAY_MS', 500)
+const SEND_DELAY_MS = envNum('CR_SEND_DELAY_MS', 300)
+const BROWSE_TIMEOUT_MS = envNum('CR_BROWSE_TIMEOUT_MS', 12000, 1000)
+// Velocidad de detección (todo ajustable por variable de entorno)
+const DEFAULT_INTERVAL_MS = envNum('CR_DEFAULT_SECONDS', 30, 5) * 1000 // intervalo si no hay uno configurado con crinterval
+const BURST_INTERVAL_MS = envNum('CR_BURST_SECONDS', 10, 3) * 1000 // intervalo acelerado tras novedades
+const BURST_DURATION_MS = envNum('CR_BURST_MINUTES', 3, 0) * 60_000 // cuánto dura la ráfaga (0 = desactivada)
+const BROWSE_CONCURRENCY = Math.min(5, Math.max(1, Math.floor(envNum('CR_BROWSE_CONCURRENCY', 3, 1)))) // páginas en paralelo (solo escaneo profundo)
+const PREP_CONCURRENCY = Math.min(8, Math.max(1, Math.floor(envNum('CR_PREP_CONCURRENCY', 4, 1)))) // portadas/títulos preparados por adelantado
+const CACHE_BUST = process.env.CR_CACHE_BUST === '1' // añade un parámetro único al browse para esquivar cachés intermedias (opt-in)
+// Protección anti-ráfagas y destinos muertos
+const MAX_PER_CYCLE = Math.max(1, Math.floor(envNum('CR_MAX_PER_CYCLE', 20, 1))) // máx. notificaciones por ciclo; el resto sigue en el siguiente
+const CATCHUP_GAP_MS = envNum('CR_CATCHUP_GAP_MIN', 20, 1) * 60_000 // sin revisar más de esto = el bot estuvo caído
+const CATCHUP_KEEP = Math.max(1, Math.floor(envNum('CR_CATCHUP_KEEP', 10, 1))) // tras una caída solo se envían las N más recientes
+const JID_MAX_FAILS = Math.floor(envNum('CR_JID_MAX_FAILS', 5, 0)) // fallos permanentes seguidos para quitar un destino (0 = nunca)
 const IMAGE_TIMEOUT_MS = envNum('CR_IMAGE_TIMEOUT_MS', 10000, 1000)
 const IMAGE_MAX_BYTES = 10 * 1024 * 1024
 const ANILIST_TIMEOUT_MS = envNum('CR_ANILIST_TIMEOUT_MS', 4000, 1)
@@ -110,6 +121,12 @@ runtime.stats.consecutiveRateLimits ??= 0
 runtime.stats.lastDeepScanAt ??= 0
 runtime.stats.lastCycleMs ??= 0
 runtime.stats.lastBrowseMs ??= 0
+runtime.stats.lastBacklogDropped ??= 0
+runtime.stats.lastDeferred ??= 0
+runtime.stats.autoRemoved ??= []
+runtime.stats.lastPersistAt ??= 0
+runtime.burstUntil ??= 0
+runtime.jidFails ??= {}
 
 applyOverrides()
 
@@ -121,6 +138,7 @@ function envNum(name, fallback, min = 0) {
 }
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+const jitter = (ms) => Math.round(ms * (0.75 + Math.random() * 0.5))
 
 let impit = null
 try {
@@ -1048,14 +1066,15 @@ async function fetchBrowseEpisodes(options = {}) {
   const deepScan = Boolean(options.deepScan)
   const defaultPages = deepScan ? getConfiguredPages() : getConfiguredNormalPages()
   const maxPages = Math.max(1, Math.min(MAX_CR_PAGES, options.maxPages || defaultPages))
-  const minPages = Math.max(1, Math.min(maxPages, options.minPages ?? Math.min(maxPages, 2)))
+  // En revisiones normales basta la página 1 si no trae nada nuevo (1 sola petición); el escaneo profundo sigue completo.
+  const minPages = Math.max(1, Math.min(maxPages, options.minPages ?? (deepScan ? Math.min(maxPages, 2) : 1)))
   const limit = Number(options.limit) > 0 ? Math.floor(Number(options.limit)) : 0
   const allowed = getAllowedAudioLocales()
   const seenSet = options.seenSet instanceof Set ? options.seenSet : new Set(loadSeen())
   const trackState = options.trackState ?? null
 
   const browsePage = async (index, start) => {
-    const params = { n: BROWSE_PAGE_SIZE, start, sort_by: 'newly_added', type: 'episode', locale: 'es-419' }
+    const params = { n: BROWSE_PAGE_SIZE, start, sort_by: 'newly_added', type: 'episode', locale: 'es-419', ...(CACHE_BUST ? { _: Date.now() } : {}) }
     try {
       return await crFetch('/content/v2/discover/browse', params, CR_BETA, BROWSE_TIMEOUT_MS)
     } catch (error) {
@@ -1076,93 +1095,79 @@ async function fetchBrowseEpisodes(options = {}) {
   let newestCandidate = null
   const nowLimit = Date.now() + 60_000
 
-  // Detección más rápida: las primeras páginas se piden en tandas paralelas
-  // (CR_BROWSE_PARALLEL) en lugar de una por una; se siguen paginando en orden.
-  const fetchPageBatch = async (indices) => {
-    const results = await Promise.all(indices.map(async (index) => {
-      const start = index === 0 ? 0 : index * BROWSE_PAGE_STEP
-      try {
-        return { index, ok: true, response: await browsePage(index, start) }
-      } catch (error) {
-        return { index, ok: false, error }
-      }
-    }))
-    return results
+  // El escaneo profundo pide varias páginas a la vez (ventana de BROWSE_CONCURRENCY);
+  // el normal va de una en una para poder detenerse en cuanto la página ya es conocida.
+  const concurrency = deepScan ? Math.min(BROWSE_CONCURRENCY, maxPages) : 1
+  const inflight = new Map()
+  const requestPage = (index) => {
+    if (index >= maxPages || inflight.has(index)) return
+    const start = index === 0 ? 0 : index * BROWSE_PAGE_STEP
+    inflight.set(index, browsePage(index, start).then((value) => ({ value }), (error) => ({ error })))
   }
 
-  let index = 0
-  while (index < maxPages) {
-    const batchCount = Math.min(BROWSE_PARALLEL, maxPages - index)
-    const indices = Array.from({ length: batchCount }, (_, i) => index + i)
-    const results = await fetchPageBatch(indices)
-    const firstFailed = results.find((r) => !r.ok)
-    if (firstFailed && firstFailed.index === 0) throw firstFailed.error
-    for (const result of results) {
-      if (!result.ok) {
-        console.warn(`[CR-Notify] Página ${result.index + 1} falló; se detiene el paginado: ${result.error.message}`)
+  for (let index = 0; index < maxPages; index++) {
+    for (let ahead = 0; ahead < concurrency; ahead++) requestPage(index + ahead)
+    const settled = await inflight.get(index)
+    inflight.delete(index)
+    if (settled.error) {
+      if (index === 0) throw settled.error
+      console.warn(`[CR-Notify] Página ${index + 1} falló; se detiene el paginado: ${settled.error.message}`)
+      break
+    }
+    const response = settled.value
+    pagesFetched++
+    const pageRows = Array.isArray(response?.data) ? response.data : response?.items || []
+    if (!pageRows.length) break
+    totalRaw += pageRows.length
+
+    let unseenAcceptedInPage = 0
+    let seenAcceptedInPage = 0
+    let trackChangesInPage = 0
+
+    for (const row of pageRows) {
+      const episode = normalizeEpisode(row, allowed)
+      if (episode.airTime > 0 && episode.airTime <= nowLimit && (!newestCandidate || episode.airTime > newestCandidate.airTime)) {
+        newestCandidate = episode
+      }
+      if (!episode.id || !episode.series) {
+        drop('incompleto')
+        totalDropped++
         continue
       }
-      const response = result.response
-      pagesFetched++
-      const pageRows = Array.isArray(response?.data) ? response.data : response?.items || []
-      if (!pageRows.length) {
-        index += batchCount
-        continue
-      }
-
-      let unseenAcceptedInPage = 0
-      let seenAcceptedInPage = 0
-      let trackChangesInPage = 0
-      totalRaw += pageRows.length
-
-      for (const row of pageRows) {
-        const episode = normalizeEpisode(row, allowed)
-        if (episode.airTime > 0 && episode.airTime <= nowLimit && (!newestCandidate || episode.airTime > newestCandidate.airTime)) {
-          newestCandidate = episode
-        }
-        if (!episode.id || !episode.series) {
-          drop('incompleto')
+      if (episode.audioLocale && !allowed.has(episode.audioLocale)) {
+        if (!seenRawIds.has(episode.id)) {
+          seenRawIds.add(episode.id)
+          drop(episode.audioLocale)
           totalDropped++
-          continue
         }
-        if (episode.audioLocale && !allowed.has(episode.audioLocale)) {
-          if (!seenRawIds.has(episode.id)) {
-            seenRawIds.add(episode.id)
-            drop(episode.audioLocale)
-            totalDropped++
-          }
-          continue
-        }
-        seenRawIds.add(episode.id)
-        if (acceptedById.has(episode.id)) {
-          acceptedById.set(episode.id, mergeEpisodes(acceptedById.get(episode.id), episode))
-          continue
-        }
-        acceptedById.set(episode.id, episode)
-        if (seenSet.size) {
-          if (!seenSet.has(episode.id)) {
-            unseenAcceptedInPage++
-          } else {
-            seenAcceptedInPage++
-            if (hasPendingTrackOrVersionChange(episode, trackState, seenSet, allowed)) {
-              trackChangesInPage++
-            }
+        continue
+      }
+      seenRawIds.add(episode.id)
+      if (acceptedById.has(episode.id)) {
+        acceptedById.set(episode.id, mergeEpisodes(acceptedById.get(episode.id), episode))
+        continue
+      }
+      acceptedById.set(episode.id, episode)
+      if (seenSet.size) {
+        if (!seenSet.has(episode.id)) {
+          unseenAcceptedInPage++
+        } else {
+          seenAcceptedInPage++
+          if (hasPendingTrackOrVersionChange(episode, trackState, seenSet, allowed)) {
+            trackChangesInPage++
           }
         }
       }
+    }
 
-      index += batchCount
-      const lastIndex = indices[indices.length - 1]
+    if (pageRows.length < BROWSE_PAGE_SIZE) break
+    if (limit > 0 && acceptedById.size >= limit) break
 
-      if (pageRows.length < BROWSE_PAGE_SIZE) { index = maxPages; break }
-      if (limit > 0 && acceptedById.size >= limit) { index = maxPages; break }
-
-      // Solo detener temprano cuando ya cubrimos minPages, la página tiene episodios válidos
-      // conocidos (no es puro relleno de doblajes descartados) y no hubo nuevos ni cambios de pistas.
-      if (!deepScan && seenSet.size && lastIndex + 1 >= minPages && unseenAcceptedInPage === 0 && trackChangesInPage === 0 && seenAcceptedInPage > 0) {
-        console.log(`[CR-Notify] Página ${lastIndex + 1} ya conocida (${seenAcceptedInPage} vistos); se detiene el paginado.`)
-        break
-      }
+    // Solo detener temprano cuando ya cubrimos minPages, la página tiene episodios válidos
+    // conocidos (no es puro relleno de doblajes descartados) y no hubo nuevos ni cambios de pistas.
+    if (!deepScan && seenSet.size && index + 1 >= minPages && unseenAcceptedInPage === 0 && trackChangesInPage === 0 && seenAcceptedInPage > 0) {
+      console.log(`[CR-Notify] Página ${index + 1} ya conocida (${seenAcceptedInPage} vistos); se detiene el paginado.`)
+      break
     }
   }
 
@@ -1706,8 +1711,7 @@ function getCronIntervalMs(cfg) {
   const configuredMs = Number(cfg.intervalMs)
   if (Number.isFinite(configuredMs) && configuredMs >= 1_000) return Math.min(configuredMs, 60 * 60_000)
   const minutesRaw = cfg.minutes ?? process.env.CR_MINUTES
-  // Detección ultrarrápida por defecto: cada 30 segundos se consulta el feed.
-  if (minutesRaw === undefined || minutesRaw === '') return 30_000
+  if (minutesRaw === undefined || minutesRaw === '') return DEFAULT_INTERVAL_MS
   const minutes = Math.min(60, Math.max(1, Math.floor(Number(minutesRaw) || 1)))
   return minutes * 60_000
 }
@@ -1749,6 +1753,8 @@ function startCron(sock) {
       try {
         const result = await checkAndSend(getSock(), false)
         skippedReason = result?.skipped || null
+        // Hubo novedades: sondeo acelerado unos minutos (los episodios y doblajes suelen salir pegados).
+        if ((result?.total || 0) > 0 && BURST_DURATION_MS > 0) runtime.burstUntil = Date.now() + BURST_DURATION_MS
       } catch (error) {
         rateLimited = error?.status === 429 || /HTTP 429/.test(error?.message || '')
         runtime.stats.lastError = error.message
@@ -1758,9 +1764,10 @@ function startCron(sock) {
         console.error('[CR-Notify] Cron:', error.message)
       }
       if (gen !== runtime.cronGen) return
+      const effectiveMs = Date.now() < (runtime.burstUntil || 0) ? Math.min(intervalMs, BURST_INTERVAL_MS) : intervalMs
       let nextWaitMs = skippedReason === 'disconnected'
-        ? Math.min(intervalMs, 15_000)
-        : Math.max(1_000, intervalMs - (Date.now() - startedAt))
+        ? Math.min(effectiveMs, 15_000)
+        : Math.max(1_000, effectiveMs - (Date.now() - startedAt))
       if (rateLimited) {
         const backoffMs = Math.min(10 * 60_000, 60_000 * 2 ** Math.min((runtime.stats.consecutiveRateLimits || 1) - 1, 3))
         nextWaitMs = Math.max(nextWaitMs, backoffMs)
@@ -1771,10 +1778,45 @@ function startCron(sock) {
     runtime.cronTimer = timer
     timer.unref?.()
   }
-  schedule(10_000)
+  schedule(5_000)
   console.log(`[CR-Notify] Cron activo → cada ${intervalLabel} | ${(cfg.targetJids || []).length} destino(s) configurado(s) | ${getConfiguredNormalPages()} pág. normal / ${getConfiguredPages()} pág. profundo`)
   console.log(`[CR-Notify] Auto-inicio | Destinos: ${(cfg.targetJids || []).length} | Modo: ${cfg.loggedIn ? 'Cuenta real' : 'Anónimo'} | Cron: ON`)
   console.log(`[CR-Notify] Delays → JID: ${SEND_JID_DELAY_MS}ms | Ep: ${SEND_DELAY_MS}ms | Browse: ${BROWSE_TIMEOUT_MS}ms`)
+}
+
+// Un destino al que ya no se puede escribir (el bot salió del grupo, canal borrado, sin permisos)
+// genera siempre el mismo error. Tras JID_MAX_FAILS fallos permanentes seguidos se quita solo.
+// Los errores transitorios (desconexión, timeout) no cuentan.
+function isPermanentSendError(error) {
+  const status = Number(error?.output?.statusCode ?? error?.statusCode ?? error?.status)
+  if (status === 403 || status === 404) return true
+  return /forbidden|not-authorized|item-not-found|not[ -]acceptable|not a participant/i.test(String(error?.message || ''))
+}
+
+function noteJidResult(jid, error = null) {
+  if (!error) {
+    delete runtime.jidFails[jid]
+    return
+  }
+  if (!JID_MAX_FAILS || !isPermanentSendError(error)) return
+  runtime.jidFails[jid] = (runtime.jidFails[jid] || 0) + 1
+  if (runtime.jidFails[jid] < JID_MAX_FAILS) return
+  delete runtime.jidFails[jid]
+  let removed = false
+  try {
+    updateCfg((cfg) => {
+      const before = cfg.targetJids.length
+      cfg.targetJids = cfg.targetJids.filter((target) => target !== jid)
+      removed = cfg.targetJids.length < before
+    })
+  } catch (err) {
+    console.warn(`[CR-Notify] No se pudo quitar el destino ${jid}: ${err.message}`)
+    return
+  }
+  if (removed) {
+    runtime.stats.autoRemoved = [...runtime.stats.autoRemoved, { jid, at: Date.now(), reason: String(error?.message || '').slice(0, 80) }].slice(-5)
+    console.warn(`[CR-Notify] Destino ${jid} quitado automáticamente tras ${JID_MAX_FAILS} fallos permanentes (${error?.message || 'sin detalle'}). Usa ${getPrefix()}crset o ${getPrefix()}crchanadd para volver a agregarlo.`)
+  }
 }
 
 async function checkAndSend(sock, manual = false) {
@@ -1796,8 +1838,11 @@ async function checkAndSend(sock, manual = false) {
   runtime.cronRunning = true
   const cycleStartedAt = Date.now()
   runtime.stats.lastCheckAt = cycleStartedAt
+  const prepared = new Map()
   try {
     return await withLock(async () => {
+      // Última revisión exitosa (se lee antes de sobrescribirla): permite saber si el bot estuvo caído.
+      const previousOkAt = Math.max(Number(loadCfg().lastOkAt) || 0, runtime.stats.lastSuccessAt || 0)
       const deepScan = manual || (Date.now() - (runtime.stats.lastDeepScanAt || 0) >= DEEP_SCAN_INTERVAL_MS)
       const notifications = await fetchNew({ deepScan })
       const detectedAt = Date.now()
@@ -1806,7 +1851,13 @@ async function checkAndSend(sock, manual = false) {
       runtime.stats.lastError = null
       runtime.stats.consecutiveErrors = 0
       runtime.stats.consecutiveRateLimits = 0
+      runtime.stats.lastBacklogDropped = 0
+      runtime.stats.lastDeferred = 0
       if (deepScan) runtime.stats.lastDeepScanAt = detectedAt
+      if (detectedAt - (runtime.stats.lastPersistAt || 0) >= 60_000) {
+        runtime.stats.lastPersistAt = detectedAt
+        try { updateCfg((cfg) => { cfg.lastOkAt = detectedAt }) } catch {}
+      }
 
       if (!notifications.length) {
         runtime.stats.lastCycleMs = detectMs
@@ -1814,14 +1865,50 @@ async function checkAndSend(sock, manual = false) {
         return { sent: 0, total: 0, skipped: null, detectMs, totalMs: detectMs }
       }
 
+      let queue = notifications
+      let dropped = 0
+      let deferred = 0
+
+      // Recuperación tras una caída: si llevaba mucho sin revisar y hay un montón acumulado, enviar todo
+      // sería una ráfaga (riesgo de límite/ban en WhatsApp). Se envían solo las más recientes del feed
+      // y las demás se marcan como vistas sin enviar.
+      if (previousOkAt && detectedAt - previousOkAt > CATCHUP_GAP_MS && queue.length > CATCHUP_KEEP) {
+        const keep = new Set([...queue].sort((a, b) => (a.browseIndex ?? 0) - (b.browseIndex ?? 0)).slice(0, CATCHUP_KEEP))
+        const stale = queue.filter((item) => !keep.has(item))
+        for (const item of stale) commitNotificationState(item)
+        queue = queue.filter((item) => keep.has(item))
+        dropped = stale.length
+        runtime.stats.lastBacklogDropped = dropped
+        console.warn(`[CR-Notify] Recuperación tras ${formatAgeMs(detectedAt - previousOkAt)} sin revisar: ${dropped} antiguas omitidas, se envían las ${queue.length} más recientes.`)
+      }
+
+      // Tope por ciclo: lo que sobra sigue sin marcarse como visto y sale en el ciclo siguiente.
+      if (queue.length > MAX_PER_CYCLE) {
+        deferred = queue.length - MAX_PER_CYCLE
+        runtime.stats.lastDeferred = deferred
+        queue = queue.slice(0, MAX_PER_CYCLE)
+        console.log(`[CR-Notify] ${deferred} notificación(es) diferidas al siguiente ciclo (tope ${MAX_PER_CYCLE}).`)
+      }
+
       const pending = loadPending()
       let sent = 0
       let partial = 0
 
-      for (let notifIndex = 0; notifIndex < notifications.length; notifIndex++) {
-        const notification = notifications[notifIndex]
+      // Prepara por adelantado (AniList + portada) las próximas notificaciones mientras se envía la actual,
+      // en vez de hacerlo una por una: en ráfagas de varios episodios el último ya no espera a los demás.
+      const prepFor = (index) => {
+        if (index >= queue.length || prepared.has(index)) return
+        const item = queue[index]
+        const delivered = new Set(Array.isArray(pending[item.key]?.deliveredJids) ? pending[item.key].deliveredJids : [])
+        if (!(loadCfg().targetJids || []).some((jid) => !delivered.has(jid))) return
+        prepared.set(index, prepareEpisodePayload(item.episode, item).then((payload) => ({ payload }), (error) => ({ error })))
+      }
+
+      for (let notifIndex = 0; notifIndex < queue.length; notifIndex++) {
+        const notification = queue[notifIndex]
         const currentJids = loadCfg().targetJids || []
         if (!currentJids.length) break
+        for (let ahead = 0; ahead < PREP_CONCURRENCY; ahead++) prepFor(notifIndex + ahead)
 
         const episode = notification.episode
         const existingPending = pending[notification.key] || {
@@ -1834,43 +1921,51 @@ async function checkAndSend(sock, manual = false) {
         const remainingJids = currentJids.filter((jid) => !deliveredSet.has(jid))
 
         if (remainingJids.length) {
-          const payload = await prepareEpisodePayload(episode, notification)
-          const deliverStartedAt = Date.now()
-          let sentNow = 0
-          try {
-            for (let i = 0; i < remainingJids.length; i++) {
-              const jid = remainingJids[i]
-              const liveSock = getSock(activeSock)
-              try {
-                if (!isSockReady(liveSock)) throw new Error('Sesión de WhatsApp desconectada')
-                await deliverPayload(liveSock, jid, payload)
-                deliveredSet.add(jid)
-                sentNow++
-                // Persistir el progreso una vez por tanda (no entre cada mensaje) y al final,
-                // para no gastar E/S síncrona entre envíos. El reintento queda cubierto igual.
-                if (i === remainingJids.length - 1) {
-                  pending[notification.key] = {
-                    deliveredJids: [...deliveredSet],
-                    attempts: existingPending.attempts || 0,
-                    firstFailedAt: existingPending.firstFailedAt || Date.now(),
-                    lastAttemptAt: Date.now(),
+          prepFor(notifIndex)
+          const prep = await prepared.get(notifIndex)
+          if (prep?.error) console.error(`[CR-Notify] No se pudo preparar ${episode.id}:`, prep.error.message)
+          const payload = prep?.payload
+          if (payload) {
+            const deliverStartedAt = Date.now()
+            let sentNow = 0
+            try {
+              for (let i = 0; i < remainingJids.length; i++) {
+                const jid = remainingJids[i]
+                const liveSock = getSock(activeSock)
+                try {
+                  if (!isSockReady(liveSock)) throw new Error('Sesión de WhatsApp desconectada')
+                  await deliverPayload(liveSock, jid, payload)
+                  noteJidResult(jid)
+                  deliveredSet.add(jid)
+                  sentNow++
+                  if (i < remainingJids.length - 1) {
+                    pending[notification.key] = {
+                      deliveredJids: [...deliveredSet],
+                      attempts: existingPending.attempts || 0,
+                      firstFailedAt: existingPending.firstFailedAt || Date.now(),
+                      lastAttemptAt: Date.now(),
+                    }
+                    savePending(pending)
+                    if (SEND_JID_DELAY_MS) await delay(jitter(SEND_JID_DELAY_MS))
                   }
-                  savePending(pending)
-                  if (SEND_JID_DELAY_MS) await delay(SEND_JID_DELAY_MS)
+                } catch (error) {
+                  noteJidResult(jid, error)
+                  console.error(`[CR-Notify] Error enviando ${episode.id} a ${jid}:`, error.message)
                 }
-              } catch (error) {
-                console.error(`[CR-Notify] Error enviando ${episode.id} a ${jid}:`, error.message)
               }
+            } finally {
+              payload.cleanup()
             }
-          } finally {
-            payload.cleanup()
+            const deliverMs = Date.now() - deliverStartedAt
+            const ageLabel = episode.airTime > 0 ? formatAgeMs(Math.max(0, detectedAt - episode.airTime)) : '—'
+            console.log(`[CR-Notify] Envío ${episode.id} (${episode.series} Ep. ${episode.epNum}) | edad API: ${ageLabel} | prep: ${payload.prepMs}ms | envío (${sentNow}/${remainingJids.length}): ${deliverMs}ms`)
           }
-          const deliverMs = Date.now() - deliverStartedAt
-          const ageLabel = episode.airTime > 0 ? formatAgeMs(Math.max(0, detectedAt - episode.airTime)) : '—'
-          console.log(`[CR-Notify] Envío ${episode.id} (${episode.series} Ep. ${episode.epNum}) | edad API: ${ageLabel} | prep: ${payload.prepMs}ms | envío (${sentNow}/${remainingJids.length}): ${deliverMs}ms`)
         }
 
-        const failedJids = currentJids.filter((jid) => !deliveredSet.has(jid))
+        // Se relee la lista: un destino pudo quitarse solo durante el envío.
+        const liveJids = loadCfg().targetJids || []
+        if (!liveJids.length) break
+        const failedJids = liveJids.filter((jid) => !deliveredSet.has(jid))
         if (failedJids.length === 0) {
           commitNotificationState(notification)
           if (pending[notification.key]) {
@@ -1879,7 +1974,7 @@ async function checkAndSend(sock, manual = false) {
           }
           sent++
         } else {
-          const anyDelivered = currentJids.some((jid) => deliveredSet.has(jid))
+          const anyDelivered = liveJids.some((jid) => deliveredSet.has(jid))
           const attempts = (existingPending.attempts || 0) + 1
           const maxAttempts = anyDelivered ? MAX_DELIVERY_ATTEMPTS : MAX_ALL_FAILED_ATTEMPTS
           if (attempts >= maxAttempts) {
@@ -1899,17 +1994,19 @@ async function checkAndSend(sock, manual = false) {
             partial++
           }
         }
-        if (SEND_DELAY_MS && notifIndex < notifications.length - 1) await delay(SEND_DELAY_MS)
+        if (SEND_DELAY_MS && notifIndex < queue.length - 1) await delay(jitter(SEND_DELAY_MS))
       }
 
       const totalMs = Date.now() - cycleStartedAt
       const sendTotalMs = totalMs - detectMs
       runtime.stats.lastCycleMs = totalMs
-      console.log(`[CR-Notify] ${sent}/${notifications.length} notificación(es) completadas en ${totalMs}ms (detección: ${detectMs}ms, envío: ${sendTotalMs}ms)${partial ? ` (${partial} con reintento pendiente)` : ''}.`)
-      return { sent, total: notifications.length, partial, skipped: null, detectMs, totalMs }
+      console.log(`[CR-Notify] ${sent}/${queue.length} notificación(es) completadas en ${totalMs}ms (detección: ${detectMs}ms, envío: ${sendTotalMs}ms)${partial ? ` (${partial} con reintento pendiente)` : ''}${deferred ? ` (${deferred} diferidas)` : ''}${dropped ? ` (${dropped} omitidas por recuperación)` : ''}.`)
+      return { sent, total: queue.length, partial, dropped, deferred, skipped: null, detectMs, totalMs }
     })
   } finally {
     runtime.cronRunning = false
+    // Portadas temporales que se prepararon pero no llegaron a usarse (ciclo interrumpido, destinos ya entregados...).
+    for (const entry of prepared.values()) entry.then((result) => result.payload?.cleanup?.()).catch(() => {})
   }
 }
 
@@ -2002,14 +2099,14 @@ async function runLogin({ msg, sock, args, isOwner }) {
   if (!first) return msg.reply(usageText)
   const tokenLogin = !password
   if (tokenLogin && (first.includes('@') || !/^[A-Za-z0-9._~-]{8,256}$/.test(first))) return msg.reply(usageText)
-  await msg.delete?.().catch(() => {})
+  try { await msg.delete?.() } catch {}
   try {
     if (tokenLogin) await loginWithEtpRt(first)
     else await loginWithAccount(first, password)
     updateCfg((cfg) => { cfg.cronDisabled = false })
     startCron(sock)
     await sock.sendMessage(msg.chat, {
-      text: `✅ Sesión iniciada en Crunchyroll (${tokenLogin ? 'modo web etp_rt' : 'cuenta TV'}). El cron quedó activo.`,
+      text: `✅ Sesión iniciada en Crunchyroll (${tokenLogin ? 'modo web etp_rt' : 'cuenta TV'}). El cron quedó activo. Si tu mensaje con las credenciales sigue visible en el chat, bórralo.`,
     })
   } catch (error) {
     console.error('[CR-Notify] Login:', error.message)
@@ -2063,6 +2160,13 @@ async function runChannelAdd({ msg, sock, args, isOwner }) {
   const allowed = isOwner || (isNewsletterJid(msg.chat) && await isChannelAdmin(sock, msg.chat))
   if (!allowed) return msg.reply('⛔ Solo el dueño puede añadir canales.')
   let inputs = (args || []).flatMap((value) => String(value).split(',').map((item) => item.trim()).filter(Boolean))
+  if (!isOwner) {
+    // un admin de canal solo puede gestionar SU canal; otros canales son cosa del dueño
+    if (inputs.length && !inputs.every((input) => parseNewsletterTarget(input)?.key === msg.chat)) {
+      return msg.reply('⛔ Solo el dueño puede gestionar otros canales. Usa el comando sin argumentos dentro de tu canal.')
+    }
+    inputs = [msg.chat]
+  }
   if (!inputs.length && isNewsletterJid(msg.chat)) inputs = [msg.chat]
   if (!inputs.length) return msg.reply(`Uso: ${getPrefix()}crchanadd <ID, JID @newsletter o enlace de canal> [...]`)
 
@@ -2097,6 +2201,13 @@ async function runChannelRemove({ msg, sock, args, isOwner }) {
   const allowed = isOwner || (isNewsletterJid(msg.chat) && await isChannelAdmin(sock, msg.chat))
   if (!allowed) return msg.reply('⛔ Solo el dueño puede quitar canales.')
   let inputs = (args || []).flatMap((value) => String(value).split(',').map((item) => item.trim()).filter(Boolean))
+  if (!isOwner) {
+    // un admin de canal solo puede gestionar SU canal; otros canales son cosa del dueño
+    if (inputs.length && !inputs.every((input) => parseNewsletterTarget(input)?.key === msg.chat)) {
+      return msg.reply('⛔ Solo el dueño puede gestionar otros canales. Usa el comando sin argumentos dentro de tu canal.')
+    }
+    inputs = [msg.chat]
+  }
   if (!inputs.length && isNewsletterJid(msg.chat)) inputs = [msg.chat]
   if (!inputs.length) return msg.reply(`Uso: ${getPrefix()}crchanrem <ID, JID @newsletter o enlace de canal> [...]`)
 
@@ -2146,18 +2257,24 @@ async function runStatus({ msg, isOwner }) {
   const errorLine = runtime.stats.lastError
     ? `⚠️ Último error: *${runtime.stats.lastError}* (${formatMxDate(runtime.stats.lastErrorAt)})\n`
     : ''
+  const notes = []
+  if (runtime.stats.lastBacklogDropped) notes.push(`🧹 Omitidas por recuperación tras caída (último ciclo): *${runtime.stats.lastBacklogDropped}*`)
+  if (runtime.stats.lastDeferred) notes.push(`⏭️ Diferidas al siguiente ciclo: *${runtime.stats.lastDeferred}*`)
+  for (const item of runtime.stats.autoRemoved) notes.push(`🗑️ Destino quitado automáticamente: ${item.jid} (${formatMxDate(item.at)})`)
+  const notesLine = notes.length ? `${notes.join('\n')}\n` : ''
   return msg.reply(
     `📊 *CR-Notify Status*\n\n` +
     `🔑 Modo: *${cfg.loggedIn ? (cfg.authMode === 'web' ? 'Cuenta real (etp_rt)' : 'Cuenta real') : 'Anónimo'}*\n` +
     `⏳ Token expira: *${exp}*\n` +
     `🔁 Refresh token: *${cfg.refreshToken ? 'Sí' : 'No'}*\n` +
-    `⏱️ Cron: cada *${intervalLabel}* (*${getConfiguredNormalPages()}* pág. normal / *${getConfiguredPages()}* pág. profundo)\n` +
+    `⏱️ Cron: cada *${intervalLabel}*${BURST_DURATION_MS ? ` (*${formatCronInterval(Math.min(getCronIntervalMs(cfg), BURST_INTERVAL_MS))}* durante ${Math.round(BURST_DURATION_MS / 60000)} min tras novedades)` : ''} · *${getConfiguredNormalPages()}* pág. normal / *${getConfiguredPages()}* pág. profundo\n` +
     `🔄 Cron activo: *${runtime.cronTimer ? 'Sí' : (cfg.cronDisabled ? 'Detenido' : 'No')}*\n` +
     `🕒 Última revisión OK: *${lastOk}*${lastDuration}\n` +
     errorLine +
     `💾 Episodios registrados: *${seen.length}/${MAX_SEEN}*\n` +
     `🈯 Episodios con pistas registradas: *${trackedLanguages}/${MAX_TRACKS}*\n` +
     `📨 Reintentos pendientes: *${pendingCount}*\n` +
+    notesLine +
     `🔐 Credenciales: *${runtime.credentialCache.source}*\n\n` +
     `🎯 *Destinos configurados (${cfg.targetJids.length}):*\n${destinations}`
   )
@@ -2179,7 +2296,7 @@ async function runCheck({ msg, sock, isOwner }) {
     await msg.react?.('✅').catch(() => {})
     const timing = Number.isFinite(result.totalMs) ? ` (${result.totalMs}ms)` : ''
     if (!result.total) return msg.reply(`✅ Revisión profunda completada${timing}: no hay episodios ni pistas nuevas.`)
-    return msg.reply(`✅ Revisión profunda completada${timing}: *${result.sent}/${result.total}* notificación(es) enviadas${result.partial ? ` (${result.partial} en reintento pendiente)` : ''}.`)
+    return msg.reply(`✅ Revisión profunda completada${timing}: *${result.sent}/${result.total}* notificación(es) enviadas${result.partial ? ` (${result.partial} en reintento pendiente)` : ''}${result.dropped ? ` · ${result.dropped} antiguas omitidas (recuperación tras caída)` : ''}${result.deferred ? ` · ${result.deferred} diferidas al siguiente ciclo` : ''}.`)
   } catch (error) {
     console.error('[CR-Notify] Check manual:', error.message)
     await msg.react?.('❎').catch(() => {})
@@ -2203,6 +2320,7 @@ async function runList({ msg, sock, args, isOwner }) {
   } catch (error) {
     console.error('[CR-Notify] Lista:', error.message)
     await msg.react?.('❎').catch(() => {})
+    return msg.reply(`❎ No pude obtener la lista: ${error.message}`)
   }
 }
 
@@ -2216,34 +2334,25 @@ async function runNotify({ msg, sock, args, isOwner }) {
   try {
     const episodes = (await fetchLatest({ limit, minPages: 1, maxPages: getConfiguredPages() })).slice(0, limit)
     if (!episodes.length) return msg.reply('📭 No se encontraron episodios.')
-    // Los episodios se preparan en paralelo (AniList + portada a la vez por episodio).
-    const payloads = await Promise.all(episodes.map((episode) => prepareEpisodePayload(episode)))
     let failedCount = 0
-    try {
-      for (let epIndex = 0; epIndex < episodes.length; epIndex++) {
-        const payload = payloads[epIndex]
-        try {
-          // Los destinos se envían en tandas cortas en paralelo en vez de uno por uno.
-          for (let i = 0; i < jids.length; i += BROWSE_PARALLEL) {
-            const batch = jids.slice(i, i + BROWSE_PARALLEL)
-            await Promise.all(batch.map(async (jid) => {
-              try {
-                await deliverPayload(sock, jid, payload)
-              } catch (error) {
-                failedCount++
-                console.error(`[CR-Notify] Notify error enviando ${episodes[epIndex].id} a ${jid}:`, error.message)
-              }
-            }))
-            if (i + BROWSE_PARALLEL < jids.length && SEND_JID_DELAY_MS) await delay(SEND_JID_DELAY_MS)
+    for (let epIndex = 0; epIndex < episodes.length; epIndex++) {
+      const episode = episodes[epIndex]
+      const payload = await prepareEpisodePayload(episode)
+      try {
+        for (let i = 0; i < jids.length; i++) {
+          const jid = jids[i]
+          try {
+            await deliverPayload(sock, jid, payload)
+            if (SEND_JID_DELAY_MS && i < jids.length - 1) await delay(SEND_JID_DELAY_MS)
+          } catch (error) {
+            failedCount++
+            console.error(`[CR-Notify] Notify error enviando ${episode.id} a ${jid}:`, error.message)
           }
-        } finally {
-          payload.cleanup()
         }
-        if (SEND_DELAY_MS && epIndex < episodes.length - 1) await delay(SEND_DELAY_MS)
+      } finally {
+        payload.cleanup()
       }
-    } catch (error) {
-      for (const payload of payloads) payload.cleanup()
-      throw error
+      if (SEND_DELAY_MS && epIndex < episodes.length - 1) await delay(SEND_DELAY_MS)
     }
     await msg.react?.(failedCount ? '⚠️' : '✅').catch(() => {})
     if (failedCount) {
@@ -2252,6 +2361,7 @@ async function runNotify({ msg, sock, args, isOwner }) {
   } catch (error) {
     console.error('[CR-Notify] Notify:', error.message)
     await msg.react?.('❎').catch(() => {})
+    return msg.reply(`❎ No pude enviar las notificaciones: ${error.message}`)
   }
 }
 
@@ -2338,7 +2448,7 @@ async function runDiag({ msg, isOwner }) {
     }
     try {
       const episodes = await fetchBrowseEpisodes({ maxPages: 2, minPages: 1 })
-      lines.push(`📚 API Browse: *OK* (${episodes.length} episodios aceptados)`)
+      lines.push(`📚 API Browse: *OK* (${episodes.length} episodios aceptados, ${runtime.stats.lastBrowseMs}ms)`)
     } catch (error) {
       lines.push(`❎ API Browse: *FALLÓ* — ${error.message}`)
     }
@@ -2407,6 +2517,9 @@ export const __test = {
   runCommand,
   hasPendingTrackOrVersionChange,
   commitNotificationState,
+  noteJidResult,
+  isPermanentSendError,
+  getCronIntervalMs,
   loadSeen,
   saveSeen,
   loadTrackState,
@@ -2425,7 +2538,7 @@ export default {
 }
 
 if (process.env.CR_DISABLE_AUTOSTART !== '1') {
-  console.log('[CR-Notify] Plugin cargado. Esperando la conexión de WhatsApp...')
+  console.log(`[CR-Notify] Plugin cargado (datos en ${TMP_DIR}). Esperando la conexión de WhatsApp...`)
   if (runtime.autoStartTimer) clearInterval(runtime.autoStartTimer)
   runtime.autoStartTimer = setInterval(() => {
     if (!fs.existsSync(CURRENT_FILE_PATH)) {

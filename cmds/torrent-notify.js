@@ -5,6 +5,7 @@ import fsp from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
+import { Transform } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 import { proto, generateWAMessageFromContent } from 'baileys'
 
@@ -496,13 +497,84 @@ async function reactOn(chatId, key, emoji) {
   } catch {}
 }
 
-function statusText({ name, group, size, pct = null, downloaded = 0, total = 0, speed = 0 }) {
+function statusText({ name, group, size, pct = null, downloaded = 0, total = 0, speed = 0, phase = 'down', fileInfo = '', upAvg = 0 }) {
+  const up = phase === 'up'
+  const label = up ? 'sᴜʙɪᴅᴀ ᴀ ᴡʜᴀᴛsᴀᴘᴘ' : 'ᴘʀᴏɢʀᴇsᴏ'
+  const speedLabel = up ? 'ᴠᴇʟ. ᴅᴇ sᴜʙɪᴅᴀ' : 'ᴠᴇʟᴏᴄɪᴅᴀᴅ'
   let text = `*「✦」 𝗧𝗢𝗥𝗥𝗘𝗡𝗧*\n> ❀ ɴᴏᴍʙʀᴇ » *${name}*\n> ✐ ɢʀᴜᴘᴏ » *${group}*`
   if (size) text += `\n> ❒ ᴘᴇsᴏ » *${formatBytes(size)}*`
+  if (fileInfo) text += `\n> ✐ ᴀʀᴄʜɪᴠᴏ » *${fileInfo}*`
   if (pct === null) text += `\n> ✰ ᴘʀᴏɢʀᴇsᴏ » *Empezando…*`
-  else if (pct < 100) text += `\n> ✰ ᴘʀᴏɢʀᴇsᴏ » *${pct}%* │ ❒ *${formatBytes(downloaded)} / ${formatBytes(total)}*\n> ✰ ᴠᴇʟᴏᴄɪᴅᴀᴅ » *${formatBytes(speed)}/s*`
-  else text += `\n> ✰ ᴘʀᴏɢʀᴇsᴏ » *Completado*`
+  else if (pct < 100) text += `\n> ✰ ${label} » *${pct}%* │ ❒ *${formatBytes(downloaded)} / ${formatBytes(total)}*\n> ✰ ${speedLabel} » *${formatBytes(speed)}/s*`
+  else {
+    text += `\n> ✰ ᴘʀᴏɢʀᴇsᴏ » *Completado*`
+    if (upAvg > 0) text += `\n> ✰ sᴜʙɪᴅᴀ » *${formatBytes(upAvg)}/s promedio*`
+  }
   return text
+}
+
+const UPLOAD_TICK_MS = 4000
+
+function readTxBytes() {
+  try {
+    const lines = fs.readFileSync('/proc/net/dev', 'utf8').split('\n').slice(2)
+    let total = 0
+    for (const line of lines) {
+      const [iface, rest] = line.split(':')
+      if (!rest || iface.trim() === 'lo') continue
+      total += Number(rest.trim().split(/\s+/)[8]) || 0
+    }
+    return total
+  } catch {
+    return null
+  }
+}
+
+function createUploadTracker({ size, onProgress, tickMs = UPLOAD_TICK_MS }) {
+  const stats = { avg: 0 }
+  const upload = async (source, opts) => {
+    const real = getSock()?.waUploadToServer
+    if (typeof real !== 'function') throw new Error('El socket no tiene función de subida.')
+    const startedAt = Date.now()
+    let counted = 0
+    let input = source
+    let byStream = false
+    if (source && typeof source.pipe === 'function') {
+      const counter = new Transform({ transform(chunk, _enc, cb) { counted += chunk.length; cb(null, chunk) } })
+      source.once('error', (error) => counter.destroy(error))
+      source.pipe(counter)
+      input = counter
+      byStream = true
+    }
+    const txStart = byStream ? null : readTxBytes()
+    let lastBytes = 0
+    let lastAt = startedAt
+    const timer = setInterval(() => {
+      const now = Date.now()
+      let current = counted
+      if (!byStream) {
+        const tx = readTxBytes()
+        if (tx === null || txStart === null) return
+        current = Math.max(0, tx - txStart)
+      }
+      const dt = (now - lastAt) / 1000
+      if (dt <= 0) return
+      const speed = Math.max(0, (current - lastBytes) / dt)
+      lastBytes = current
+      lastAt = now
+      const shown = size > 0 ? Math.min(current, size) : current
+      const pct = size > 0 ? Math.min(99, Math.floor((shown / size) * 100)) : 0
+      onProgress?.({ pct, sent: shown, total: size, speed })
+    }, tickMs)
+    try {
+      return await real(input, opts)
+    } finally {
+      clearInterval(timer)
+      const secs = (Date.now() - startedAt) / 1000
+      if (secs > 0 && size > 0) stats.avg = size / secs
+    }
+  }
+  return { upload, stats }
 }
 
 const READ_MORE = String.fromCharCode(8206).repeat(4001)
@@ -510,7 +582,7 @@ const READ_MORE = String.fromCharCode(8206).repeat(4001)
 function infoText(title, langs) {
   const audios = langs.audioLabels?.length ? langs.audioLabels.join(', ') : 'No indicado'
   const subs = langs.subLabels?.length ? langs.subLabels.join(', ') : 'No indicado'
-  return `*「✦」 𝗜𝗡𝗙𝗢*${READ_MORE}\n*❀ ɴᴏᴍʙʀᴇ »* \`${title}\`\n> ✐ ᴀᴜᴅɪᴏs » ${audios}\n> ✐ sᴜʙᴛɪᴛᴜʟᴏs » ${subs}`
+  return `*「✦」 𝗜𝗡𝗙𝗢*${READ_MORE}\n> *❀ ɴᴏᴍʙʀᴇ » ${title}*\n> ✐ ᴀᴜᴅɪᴏs » ${audios}\n> ✐ sᴜʙᴛɪᴛᴜʟᴏs » ${subs}`
 }
 
 async function deliverTorrent(chatId, item, group) {
@@ -548,21 +620,29 @@ async function deliverTorrent(chatId, item, group) {
     if (!sendable.length) throw new Error('Se descargó, pero no quedó ningún archivo para enviar (pasan de 2 GB o del límite de 20).')
     await reactOn(chatId, statusMsg?.key, '📤')
     let sent = 0
-    for (const file of sendable) {
+    const speeds = []
+    for (const [index, file] of sendable.entries()) {
       const name = path.basename(file.rel) || item.title
+      const fileInfo = sendable.length > 1 ? `${index + 1}/${sendable.length}` : ''
+      const tracker = createUploadTracker({
+        size: file.size,
+        onProgress: ({ pct, sent: bytes, total, speed }) => editStatus(statusText({ name: item.title, group, size: item.size, pct, downloaded: bytes, total, speed, phase: 'up', fileInfo })),
+      })
+      editStatus(statusText({ name: item.title, group, size: item.size, pct: 0, downloaded: 0, total: file.size, speed: 0, phase: 'up', fileInfo }))
       try {
         await sendWithRetry(chatId, {
           document: { url: file.filePath },
           mimetype: mimeFor(path.extname(name)),
           fileName: name,
-        })
+        }, { upload: tracker.upload })
         sent++
+        if (tracker.stats.avg > 0) speeds.push(tracker.stats.avg)
       } catch (error) {
         console.error('[torrent-notify] no se pudo enviar', name, error?.message || error)
       }
     }
     if (!sent) throw new Error('Se descargó, pero no pude enviar ningún archivo por WhatsApp.')
-    editStatus(statusText({ name: item.title, group, size: item.size, pct: 100 }))
+    editStatus(statusText({ name: item.title, group, size: item.size, pct: 100, upAvg: speeds.length ? speeds.reduce((x, y) => x + y, 0) / speeds.length : 0 }))
     await reactOn(chatId, statusMsg?.key, '✅')
     try {
       const langs = await fetchLanguages(item.guid)

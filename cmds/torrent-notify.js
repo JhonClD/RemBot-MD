@@ -1,62 +1,3 @@
-// torrent-notify.js — Notificador de torrents como tio-notify en Rikka,
-// pero mirando el RSS de Nyaa en vez de una página de anime.
-// Autor: Jhon 𝗖𝗜𝗗. El bot sondea el RSS de Nyaa cada 30 segundos (`.trrval` lo cambia) y
-// manda lo nuevo de los grupos que estén prendidos en ese chat:
-// `.varyg on`, `.hub on`, `.raws on` (empiezan apagados) y `off`
-// para quitarlos. Solo se toman torrents de VARYG, ToonsHub y
-// Erai-raws. Cuando aparece uno nuevo, se baja con aria2c (el mismo
-// motor del comando .torrent, con sus mismos límites: 2 GB por
-// archivo, 20 archivos, 10 GB en total, 15 minutos, corta a los 2 min
-// sin velocidad) y se manda al grupo como documento sin caption, con
-// tarjeta ✦ y reacciones ⏳📥📤✅❌ sobre el mensaje de estado. Los ya
-// enviados quedan en un JSON y no se repiten.
-//
-// Comandos para elegir a mano: `.varyg check` muestra los 10 últimos
-// de VARYG en una lista nativa con botones para tocar; `.varyg check
-// 3` manda el tercero más reciente directamente. Igual `.hub check` y
-// `.raws check`.
-//
-// Filtro de idiomas: antes de bajar un torrent, el bot abre su página
-// en Nyaa y lee los audios y subtítulos. Solo pasa si tiene al menos
-// un audio permitido (japonés, español latino, español castellano,
-// inglés) Y al menos un subtítulo permitido (español latino, español
-// castellano, inglés). Si la página no dice los idiomas, se descarta.
-// Ojo: casi todos los lanzamientos de estos grupos traen audio
-// japonés y subtítulos en inglés/español, así que el filtro deja
-// pasar la mayoría; lo que de verdad recorta el volumen son los
-// grupos prendidos y que de cada episodio solo se baja la mejor
-// calidad.
-//
-// Detalles que importan:
-// - Nyaa publica el mismo episodio en varias calidades (Erai-raws
-//   saca 480p/720p/1080p): de cada episodio se baja solo una, la mejor
-//   (1080p > 720p > 480p); si la mejor sale después, se baja esa y no
-//   la anterior. El "episodio" se reconoce por el núcleo del título
-//   (título sin grupo, sin corchetes y sin calidad).
-// - VARYG pone el grupo al final con guion (`...H.264-VARYG`);
-//   ToonsHub y Erai-raws lo ponen al inicio entre corchetes
-//   (`[Erai-raws] ...`). El filtro acepta las dos formas.
-// - La primera vez que se prende un grupo NO se descarga nada: lo
-//   que ya está en el RSS se marca como visto (como rss-notify).
-// - Un torrent sin semillas se marca como visto y no se baja (si tiene
-//   menos de 1 hora se vuelve a mirar: Nyaa tarda en contar semillas);
-//   uno que falla al bajar se reintenta solo si pasaron 6 horas.
-// - Si el RSS trae el peso, se descartan ANTES de bajar los que no
-//   caben en los límites (más de 2 GB por episodio suelto o 10 GB en
-//   total), así gana la mejor calidad que sí se puede enviar.
-// - Apagar un grupo y volver a prenderlo empieza de cero (marca lo que
-//   ya hay como visto): no baja lo publicado mientras estuvo apagado.
-// - Los torrents dependen de semillas: sin ellas no hay descarga y el
-//   aviso dirá que falló. No es un fallo del bot, es la red BitTorrent.
-
-// Versión "solución Claude" — cambios respecto a la original:
-// - El estado (JSON) ya no se pisa: cada cambio carga y guarda en el
-//   momento, sin esperar descargas de por medio (mutate).
-// - Los fallos sí se reintentan a las 6 h (antes quedaban como vistos).
-// - El peso se lee del RSS ("1.4 GiB") y filtra antes de bajar.
-// - Cola de descargas: solo una a la vez (sondeo, botones y `check N`).
-// - 0 semillas en algo recién subido no se descarta para siempre.
-// - `tncheck` ya no dice "undefined"; `.varyg on` tras `off` resiembra.
 import * as cheerio from 'cheerio'
 import { execFile, spawn } from 'node:child_process'
 import fs from 'node:fs'
@@ -72,27 +13,23 @@ const execFileAsync = promisify(execFile)
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const BOT_ROOT = path.resolve(__dirname, '..')
 
-// Solo estos grupos (constante arriba del archivo para añadir más).
 const ALLOWED_GROUPS = ['VARYG', 'ToonsHub', 'Erai-raws']
-// Comando -> grupo: varyg = VARYG, hub = ToonsHub, raws = Erai-raws.
 const GROUP_MAP = { varyg: 'VARYG', hub: 'ToonsHub', raws: 'Erai-raws' }
 const NYAA_RSS = process.env.TN_RSS_BASE || 'https://nyaa.si/?page=rss&c=1_2&f=0&q='
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
 
-// Límites iguales que el comando .torrent.
 const MAX_SIZE = 2 * 1024 * 1024 * 1024
 const MAX_TOTAL = 10 * 1024 * 1024 * 1024
 const MAX_FILES = 20
 const DOWNLOAD_TIMEOUT_MS = 15 * 60 * 1000
 const FAILED_RETRY_MS = 6 * 60 * 60 * 1000
+const MAX_FAIL_ATTEMPTS = 3
 const LANG_RETRY_MS = 10 * 60 * 1000
 const MAX_SEEN = 500
 const MAX_CORES = 500
-const NO_SEEDS_GRACE_MS = 60 * 60 * 1000 // 0 semillas en algo de menos de 1 h: se vuelve a mirar
-const LANG_CONCURRENCY = 4 // páginas de Nyaa leídas a la vez en `check`
+const NO_SEEDS_GRACE_MS = 60 * 60 * 1000
+const LANG_CONCURRENCY = 4
 
-// Intervalo del sondeo: 30 s por defecto, entre 30 s y 60 min (se cambia
-// con `.trrval`, por ejemplo `.trrval 5` = cada 5 min).
 const DEFAULT_INTERVAL_SEC = 30
 const MIN_INTERVAL_SEC = 30
 const MAX_INTERVAL_SEC = 60 * 60
@@ -147,8 +84,6 @@ function parseAriaSize(text) {
   return Math.round(value * (mult[m[2].toUpperCase()] || 1))
 }
 
-// --- Estado (JSON atómico, como crunchyroll-notify) ---
-
 function loadState() {
   try {
     const raw = fs.readFileSync(STATE_PATH, 'utf8')
@@ -169,10 +104,6 @@ function saveState(state) {
   }
 }
 
-// Carga el JSON, aplica el cambio y lo guarda, todo seguido y SIN await
-// en medio (Node es de un solo hilo, así que nada se cuela). Así un
-// sondeo largo o una descarga de minutos nunca pisa con datos viejos lo
-// que cambió mientras tanto (`.varyg off`, `trrval`, `tnstop`, listas).
 function mutate(fn) {
   const state = loadState()
   const result = fn(state)
@@ -180,9 +111,6 @@ function mutate(fn) {
   return result
 }
 
-// Cola de una sola descarga a la vez: el sondeo, los botones y
-// `check N` comparten el mismo carril (menos carga en el celular y sin
-// envíos duplicados). Un fallo no rompe la cola.
 function runExclusive(task) {
   const prev = runtime.queue || Promise.resolve()
   const run = prev.catch(() => {}).then(task)
@@ -196,8 +124,6 @@ function getIntervalSec(state) {
   return DEFAULT_INTERVAL_SEC
 }
 
-// `60s` -> 60, `60m` -> 3600, `5` -> 300 (sin letra son minutos).
-// Devuelve null si no es válido o está fuera de rango (30 s – 60 m).
 function parseDuration(raw) {
   const m = String(raw || '').trim().toLowerCase().match(/^(\d+)\s*([sm])?$/)
   if (!m) return null
@@ -210,10 +136,6 @@ function formatInterval(sec) {
   return sec % 60 === 0 ? `${sec / 60} min` : `${sec} s`
 }
 
-// --- Filtro por grupo, calidad y núcleo del título ---
-
-// El grupo va al inicio entre corchetes ([Erai-raws] ...) o al final
-// con guion (...H.264-VARYG). Devuelve el grupo o null.
 function matchGroup(title) {
   const t = cleanText(title)
   for (const g of ALLOWED_GROUPS) {
@@ -224,13 +146,10 @@ function matchGroup(title) {
   return null
 }
 
-// ¿Parece un lote (varios episodios en un torrent)? Esos sí pueden pasar
-// de 2 GB en total porque se mandan archivo por archivo.
 function isLikelyBatch(title) {
   return /\bbatch\b|\bcomplete\b|\bS\d{1,2}\b(?!\s*E\d)/i.test(String(title || ''))
 }
 
-// Calidad del título: 2160p/4K > 1080p > 720p > 480p > resto.
 function qualityRank(title) {
   const t = cleanText(title)
   if (/\b(2160p|4k)\b/i.test(t)) return 4
@@ -240,9 +159,6 @@ function qualityRank(title) {
   return 0
 }
 
-// Núcleo del título: sin grupo, sin bloques [...] y sin calidad ni
-// codec. Dos calidades del mismo episodio dan el mismo núcleo, también
-// si una es HEVC y la otra AVC. Una v2 sigue siendo episodio nuevo.
 function titleCore(title) {
   let t = cleanText(title).toLowerCase()
   for (const g of ALLOWED_GROUPS) {
@@ -256,24 +172,10 @@ function titleCore(title) {
   return t.replace(/\s+/g, ' ').trim()
 }
 
-// --- Filtro de idiomas (se lee de la página del torrent en Nyaa) ---
-//
-// Los tres grupos publican los idiomas en la descripción, con tres
-// formatos distintos:
-// - VARYG: `Audios (1): Japanese, AAC 2.0` / `Subtitles (9): English, ...`
-// - ToonsHub: `Audio: Japanese` / `Subtitles: English, Chinese, ...`
-// - Erai-raws: `Audio Info:` + líneas `**Japanese** ...` /
-//   `Subtitles Info:` + líneas `**English** ...`
-// Por eso se lee por secciones: el texto entre el encabezado de
-// audios y el de subtítulos, y el de subtítulos hasta el siguiente
-// encabezado (Chapters/Duration/...).
-
 const LANG_WORDS = ['japanese', 'english', 'spanish', 'chinese', 'arabic', 'german', 'french', 'italian', 'portuguese', 'russian', 'korean', 'indonesian', 'thai', 'vietnamese', 'malay', 'polish', 'turkish', 'dutch', 'hindi']
 const ALLOWED_AUDIOS = new Set(['ja', 'es-lat', 'es-eu', 'en'])
 const ALLOWED_SUBS = new Set(['es-lat', 'es-eu', 'en'])
 
-// Extrae códigos de idioma de un trozo de texto: ja/en/es-lat/es-eu/u
-// otro idioma conocido (los demás se devuelven como 'other').
 function langCodesOf(text) {
   const codes = new Set()
   const t = String(text || '')
@@ -284,8 +186,6 @@ function langCodesOf(text) {
     if (/latin|mexico|argentina|colombia|chile|peru|venezuela|ecuador|bolivia|paraguay|uruguay|cuba|dominican|puerto/.test(q)) codes.add('es-lat')
     else codes.add('es-eu')
   }
-  // "Spanish" sin paréntesis (Erai lo usa para el europeo, que ya
-  // viene aparte como "Spanish (Latin_America)").
   if (/spanish(?!\s*\()/i.test(t)) codes.add('es-eu')
   for (const w of LANG_WORDS) {
     if (w === 'japanese' || w === 'english' || w === 'spanish') continue
@@ -294,8 +194,22 @@ function langCodesOf(text) {
   return codes
 }
 
-// Recorta la sección que empieza en el encabezado `startRe` y termina
-// en el primer encabezado de `stopRes` (o al final del texto).
+function langLabels(text) {
+  const out = []
+  const seen = new Set()
+  const re = new RegExp(`\\b(${LANG_WORDS.join('|')})\\b(?:\\s*\\(([^)]*)\\))?`, 'gi')
+  for (const m of String(text || '').matchAll(re)) {
+    const base = m[1][0].toUpperCase() + m[1].slice(1).toLowerCase()
+    const extra = cleanText(String(m[2] || '').replace(/_/g, ' '))
+    const label = extra ? `${base} (${extra})` : base
+    const key = label.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(label)
+  }
+  return out
+}
+
 function sectionText(lines, startRe, stopRes) {
   const start = lines.findIndex(l => startRe.test(l))
   if (start < 0) return ''
@@ -308,20 +222,14 @@ function sectionText(lines, startRe, stopRes) {
 
 function parseLanguages(descText) {
   const lines = String(descText || '').split('\n').map(l => l.trim()).filter(Boolean)
-  // El encabezado puede llevar contador ("Audios (1):") o "Info"
-  // ("Audio Info:") además del simple ("Audio:").
   const audioHeadRe = /audios?\s*(?:\([^)]*\)|\s*info)?\s*:/i
   const subHeadRe = /subtitles?\s*(?:\([^)]*\)|\s*info)?\s*:/i
   const audioText = sectionText(lines, audioHeadRe, [subHeadRe, /chapters?/i, /duration/i])
   const subText = sectionText(lines, subHeadRe, [/chapters?/i, /duration/i, audioHeadRe])
   if (!audioText && !subText) return null
-  return { audios: langCodesOf(audioText), subs: langCodesOf(subText) }
+  return { audios: langCodesOf(audioText), subs: langCodesOf(subText), audioLabels: langLabels(audioText), subLabels: langLabels(subText) }
 }
 
-// Lee los idiomas de la página del torrent. Devuelve null si la página
-// cargó pero no dice los idiomas (o el torrent ya no existe). LANZA un
-// error si la página no se pudo leer (red, tiempo agotado, HTTP 5xx):
-// eso es transitorio y el llamador lo reintenta en vez de descartar.
 async function fetchLanguages(viewUrl) {
   let res
   try {
@@ -336,9 +244,6 @@ async function fetchLanguages(viewUrl) {
   if (!res.ok) throw new Error(`La página respondió HTTP ${res.status}.`)
   const htmlText = await res.text()
   const $ = cheerio.load(htmlText)
-  // Cheerio .text() pierde los <br> y los cierres de bloque: se
-  // convierten a saltos de línea ANTES de sacar el texto, si no el
-  // parser de secciones mezcla audios con subtítulos.
   const rawHtml = $('#torrent-description').html() || ''
   const desc = cheerio.load(rawHtml.replace(/<br\s*\/?>/gi, '\n').replace(/<\/(p|div|li|tr|h\d)>/gi, '\n')).root().text() || ''
   if (!desc.trim()) return null
@@ -351,9 +256,6 @@ function passesLanguage(langs) {
   const subOk = [...langs.subs].some(c => ALLOWED_SUBS.has(c))
   return audioOk && subOk
 }
-
-// --- aria2c (mismo patrón que torrent.js: binario del sistema o
-// descarga estática a lib/aria2c, sin sembrar) ---
 
 const ARIA2_VERSION = '3.1.1'
 const ARIA2_ASSET = process.arch === 'arm64'
@@ -410,8 +312,6 @@ async function ensureAria2c() {
   return aria2State.initPromise
 }
 
-// Recorre una carpeta y devuelve sus archivos (sin controles .aria2
-// ni el .torrent de origen). Comprueba que nada se salga de la carpeta.
 async function walkFiles(dir) {
   const out = []
   async function walk(current) {
@@ -438,8 +338,6 @@ async function walkFiles(dir) {
   return out
 }
 
-// ¿Quedó algún control .aria2? Entonces aria2 paró a medias y hay
-// archivos parciales en la carpeta.
 async function hasPartialFiles(dir) {
   let entries
   try { entries = await fsp.readdir(dir, { withFileTypes: true }) } catch { return false }
@@ -451,18 +349,12 @@ async function hasPartialFiles(dir) {
   return false
 }
 
-// ¿El peso descargado coincide con el del torrent? Sin peso conocido
-// no se puede comprobar y se da por bueno.
 function totalIsComplete(files, expectedSize) {
   if (!expectedSize) return true
   const total = (files || []).reduce((a, f) => a + (f.size || 0), 0)
   return total >= expectedSize * 0.95
 }
 
-// --- RSS de Nyaa ---
-
-// Lee el RSS de una búsqueda y devuelve los items nuevos-viejos en
-// orden (el RSS ya viene del más reciente al más viejo).
 async function fetchRss(query) {
   const url = NYAA_RSS + encodeURIComponent(query)
   const res = await fetch(url, {
@@ -483,23 +375,18 @@ async function fetchRss(query) {
     const link = cleanText(fields.link)
     if (!title || !link) return
     const seedersNum = Number(fields.seeders)
-    // Nyaa manda el peso como texto ("1.4 GiB"), no como número.
     const sizeBytes = parseAriaSize(fields.size) ?? (fields.size && Number.isFinite(Number(fields.size)) ? Number(fields.size) : null)
     items.push({
       title,
       link,
       guid: cleanText(fields.guid) || link,
       pubDate: Date.parse(fields.pubdate) || 0,
-      // Ojo: Number('0') es 0 y `0 || null` da null; 0 semillas es
-      // un valor real y debe quedarse en 0 para poder descartarlo.
       seeders: Number.isFinite(seedersNum) ? seedersNum : null,
       size: sizeBytes,
     })
   })
   return items
 }
-
-// --- Descarga de un torrent con aria2c (mismo patrón que torrent.js) ---
 
 async function downloadTorrent({ source, tmpDir, onProgress }) {
   const aria2c = await ensureAria2c()
@@ -572,8 +459,6 @@ async function downloadTorrent({ source, tmpDir, onProgress }) {
   return { totalBytes }
 }
 
-// --- Socket vivo y envío con reintento (como tio-notify / crunchyroll) ---
-
 function getSock(fallback) {
   return global.sock || fallback || runtime.storedSock || null
 }
@@ -611,8 +496,6 @@ async function reactOn(chatId, key, emoji) {
   } catch {}
 }
 
-// --- Un torrent nuevo: bajar y mandar ---
-
 function statusText({ name, group, size, pct = null, downloaded = 0, total = 0, speed = 0 }) {
   let text = `*「✦」 𝗧𝗢𝗥𝗥𝗘𝗡𝗧*\n> ❀ ɴᴏᴍʙʀᴇ » *${name}*\n> ✐ ɢʀᴜᴘᴏ » *${group}*`
   if (size) text += `\n> ❒ ᴘᴇsᴏ » *${formatBytes(size)}*`
@@ -620,6 +503,14 @@ function statusText({ name, group, size, pct = null, downloaded = 0, total = 0, 
   else if (pct < 100) text += `\n> ✰ ᴘʀᴏɢʀᴇsᴏ » *${pct}%* │ ❒ *${formatBytes(downloaded)} / ${formatBytes(total)}*\n> ✰ ᴠᴇʟᴏᴄɪᴅᴀᴅ » *${formatBytes(speed)}/s*`
   else text += `\n> ✰ ᴘʀᴏɢʀᴇsᴏ » *Completado*`
   return text
+}
+
+const READ_MORE = String.fromCharCode(8206).repeat(4001)
+
+function infoText(title, langs) {
+  const audios = langs.audioLabels?.length ? langs.audioLabels.join(', ') : 'No indicado'
+  const subs = langs.subLabels?.length ? langs.subLabels.join(', ') : 'No indicado'
+  return `*「✦」 𝗜𝗡𝗙𝗢*${READ_MORE}\n*❀ ɴᴏᴍʙʀᴇ »* \`${title}\`\n> ✐ ᴀᴜᴅɪᴏs » ${audios}\n> ✐ sᴜʙᴛɪᴛᴜʟᴏs » ${subs}`
 }
 
 async function deliverTorrent(chatId, item, group) {
@@ -636,7 +527,6 @@ async function deliverTorrent(chatId, item, group) {
   try {
     statusMsg = await sendWithRetry(chatId, { text: statusText({ name: item.title, group, size: item.size }) })
     await reactOn(chatId, statusMsg?.key, '⏳')
-    // El .torrent se baja a un archivo y aria2c lo lee de ahí.
     const res = await fetch(item.link, { headers: { 'User-Agent': UA }, redirect: 'follow', signal: AbortSignal.timeout(30000) })
     if (!res.ok) throw new Error(`No pude bajar el .torrent (HTTP ${res.status}).`)
     const buf = Buffer.from(await res.arrayBuffer())
@@ -652,20 +542,15 @@ async function deliverTorrent(chatId, item, group) {
     })
 
     const files = await walkFiles(tmpDir)
-    // Descarga parcial: si quedó algún control .aria2 o el peso no
-    // coincide con el del torrent, aria2 paró a medias y el archivo
-    // no está completo; no se envía como si lo estuviera.
     if (await hasPartialFiles(tmpDir)) throw new Error('La descarga quedó incompleta (archivos parciales). Se reintentará en 6 h.')
     if (!totalIsComplete(files, item.size)) throw new Error('La descarga quedó incompleta (el peso no coincide con el del torrent). Se reintentará en 6 h.')
-    const sendable = files.filter(f => (f.size || 0) <= MAX_SIZE).slice(0, MAX_FILES)
+    const sendable = files.filter(f => (f.size || 0) <= MAX_SIZE).sort((a, b) => a.rel.localeCompare(b.rel, undefined, { numeric: true })).slice(0, MAX_FILES)
     if (!sendable.length) throw new Error('Se descargó, pero no quedó ningún archivo para enviar (pasan de 2 GB o del límite de 20).')
     await reactOn(chatId, statusMsg?.key, '📤')
     let sent = 0
     for (const file of sendable) {
       const name = path.basename(file.rel) || item.title
       try {
-        // Con reintento: si el socket se reconecta justo al terminar una
-        // descarga larga, el archivo no se pierde.
         await sendWithRetry(chatId, {
           document: { url: file.filePath },
           mimetype: mimeFor(path.extname(name)),
@@ -679,6 +564,14 @@ async function deliverTorrent(chatId, item, group) {
     if (!sent) throw new Error('Se descargó, pero no pude enviar ningún archivo por WhatsApp.')
     editStatus(statusText({ name: item.title, group, size: item.size, pct: 100 }))
     await reactOn(chatId, statusMsg?.key, '✅')
+    try {
+      const langs = await fetchLanguages(item.guid)
+      if (langs) {
+        await sendWithRetry(chatId, { text: infoText(item.title, langs) })
+      }
+    } catch (error) {
+      console.error('[torrent-notify] no se pudo mandar audios/subtítulos:', error?.message || error)
+    }
     return sent
   } catch (error) {
     editStatus(`*「✦」 𝗧𝗢𝗥𝗥𝗘𝗡𝗧*\n> ✖ ᴇʀʀᴏʀ » *${item.title}*\n> ✖ ᴇʀʀᴏʀ » *${error?.message || 'No se pudo descargar.'}*`)
@@ -689,11 +582,6 @@ async function deliverTorrent(chatId, item, group) {
   }
 }
 
-// --- Sondeo ---
-
-// Estado por chat: qué grupos están prendidos (empiezan apagados),
-// y por cada grupo sus vistos, núcleos enviados, fallos y la última
-// lista mostrada por el check (para los botones).
 function subOf(state, chatId) {
   const sub = state[chatId]
   if (!sub || typeof sub !== 'object') return null
@@ -702,6 +590,7 @@ function subOf(state, chatId) {
   if (!sub.sentCores || typeof sub.sentCores !== 'object' || Array.isArray(sub.sentCores)) sub.sentCores = {}
   if (!sub.failed || typeof sub.failed !== 'object' || Array.isArray(sub.failed)) sub.failed = {}
   if (!sub.langFailed || typeof sub.langFailed !== 'object' || Array.isArray(sub.langFailed)) sub.langFailed = {}
+  if (!sub.attempts || typeof sub.attempts !== 'object' || Array.isArray(sub.attempts)) sub.attempts = {}
   if (!sub.lists || typeof sub.lists !== 'object') sub.lists = {}
   for (const key of Object.keys(GROUP_MAP)) {
     if (typeof sub.groups[key] !== 'boolean') sub.groups[key] = false
@@ -709,6 +598,7 @@ function subOf(state, chatId) {
     if (!sub.sentCores[key] || typeof sub.sentCores[key] !== 'object') sub.sentCores[key] = {}
     if (!sub.failed[key] || typeof sub.failed[key] !== 'object') sub.failed[key] = {}
     if (!sub.langFailed[key] || typeof sub.langFailed[key] !== 'object') sub.langFailed[key] = {}
+    if (!sub.attempts[key] || typeof sub.attempts[key] !== 'object') sub.attempts[key] = {}
   }
   return sub
 }
@@ -722,8 +612,6 @@ function pushSeen(sub, groupKey, guid) {
   if (!sub.seen[groupKey].includes(guid)) sub.seen[groupKey].push(guid)
 }
 
-// Quita los avisos de fallo ya vencidos (no cambian nada: el filtro ya
-// los ignora pasado el tiempo) para que el JSON no crezca sin fin.
 function pruneExpired(sub, groupKey, now) {
   for (const [guid, at] of Object.entries(sub.failed[groupKey])) {
     if (!(now - at < FAILED_RETRY_MS)) delete sub.failed[groupKey][guid]
@@ -733,8 +621,6 @@ function pruneExpired(sub, groupKey, now) {
   }
 }
 
-// Marca un torrent como enviado. Carga y guarda el estado al momento
-// (no recibe `state`: la descarga pudo tardar minutos).
 function markSent(chatId, groupKey, item, rank) {
   const state = loadState()
   const sub = subOf(state, chatId)
@@ -744,6 +630,7 @@ function markSent(chatId, groupKey, item, rank) {
   if (core) sub.sentCores[groupKey][core] = Math.max(sub.sentCores[groupKey][core] || 0, rank)
   delete sub.failed[groupKey][item.guid]
   delete sub.langFailed[groupKey][item.guid]
+  delete sub.attempts[groupKey][item.guid]
   if (sub.seen[groupKey].length > MAX_SEEN) sub.seen[groupKey] = sub.seen[groupKey].slice(-MAX_SEEN)
   const coreKeys = Object.keys(sub.sentCores[groupKey])
   if (coreKeys.length > MAX_CORES) {
@@ -765,8 +652,6 @@ async function checkGroup(chatId, groupKey, fetchRssFn = fetchRss) {
     return { ...none, rssError: error?.message || String(error) }
   }
 
-  // Bloque síncrono: siembra o elige candidatos con el estado recién
-  // cargado (el RSS tardó y el estado pudo cambiar mientras tanto).
   const plan = mutate((state) => {
     const sub = subOf(state, chatId)
     if (!sub || !sub.groups[groupKey]) return null
@@ -774,9 +659,6 @@ async function checkGroup(chatId, groupKey, fetchRssFn = fetchRss) {
     const cores = sub.sentCores[groupKey]
     const isNewGroup = sub.seen[groupKey].length === 0 && Object.keys(cores).length === 0
     if (isNewGroup) {
-      // Primera vez que se prende este grupo: lo que ya está en el
-      // RSS se marca como visto y no se descarga nada (si no, bajaría
-      // 75 torrents de golpe).
       sub.seen[groupKey] = items.map(i => i.guid).slice(0, MAX_SEEN)
       for (const item of items) {
         const core = titleCore(item.title)
@@ -787,7 +669,6 @@ async function checkGroup(chatId, groupKey, fetchRssFn = fetchRss) {
     pruneExpired(sub, groupKey, now)
     const seen = new Set(sub.seen[groupKey])
 
-    // Solo este grupo, no vistos, no fallidos recientes, con semillas.
     const candidates = []
     for (const item of items) {
       if (matchGroup(item.title) !== groupName) continue
@@ -797,14 +678,10 @@ async function checkGroup(chatId, groupKey, fetchRssFn = fetchRss) {
       const langFailedAt = sub.langFailed[groupKey][item.guid]
       if (langFailedAt && now - langFailedAt < LANG_RETRY_MS) continue
       if (item.seeders === 0) {
-        // Nyaa tarda un rato en contar las semillas de lo recién subido:
-        // si es nuevo se vuelve a mirar en el próximo sondeo.
         if (item.pubDate && now - item.pubDate < NO_SEEDS_GRACE_MS) continue
         pushSeen(sub, groupKey, item.guid)
         continue
       }
-      // Lo que no cabe en los límites se descarta antes de bajarlo, para
-      // que no gane un 4K de 8 GB que luego no se puede enviar.
       if (item.size && (item.size > MAX_TOTAL || (item.size > MAX_SIZE && !isLikelyBatch(item.title)))) {
         console.log('[torrent-notify] descartado por peso:', item.title, formatBytes(item.size))
         pushSeen(sub, groupKey, item.guid)
@@ -815,16 +692,13 @@ async function checkGroup(chatId, groupKey, fetchRssFn = fetchRss) {
     return { candidates, cores: { ...cores } }
   })
 
-  if (!plan) return none // se apagó el grupo mientras se leía el RSS
+  if (!plan) return none
   if (plan.seeded) {
     console.log(`[torrent-notify] ${chatId} (${groupName}): primera vez, ${plan.total} marcados como vistos`)
     return { sent: 0, skipped: plan.total, failed: 0, seeded: true }
   }
 
   const { candidates, cores } = plan
-  // De cada episodio (mismo núcleo) las calidades ordenadas de mejor a
-  // peor: se prueba la mejor, y si se descarta por idiomas se intenta
-  // la siguiente (antes el 720p se perdía cuando su 1080p no pasaba).
   const byCore = new Map()
   for (const item of candidates) {
     const core = titleCore(item.title)
@@ -834,7 +708,6 @@ async function checkGroup(chatId, groupKey, fetchRssFn = fetchRss) {
     byCore.get(core).push({ ...item, core, rank })
   }
   for (const list of byCore.values()) list.sort((a, b) => b.rank - a.rank || (b.pubDate || 0) - (a.pubDate || 0))
-  // `?? -1`: un título sin resolución (rank 0) también cuenta como nuevo.
   const picked = [...byCore.values()]
     .map(list => list[0])
     .filter(item => (cores[item.core] ?? -1) < item.rank)
@@ -850,8 +723,6 @@ async function checkGroup(chatId, groupKey, fetchRssFn = fetchRss) {
   }
   while (queue.length) {
     const item = queue.shift()
-    // Filtro de idiomas: se lee la página del torrent. Si la página no
-    // se pudo leer, NO se marca como visto: se reintenta 10 min después.
     let langs = null
     let langReadFailed = false
     try { langs = await fetchLanguages(item.guid) } catch (error) {
@@ -874,8 +745,6 @@ async function checkGroup(chatId, groupKey, fetchRssFn = fetchRss) {
     })
     if (!langOk) {
       console.log('[torrent-notify] descartado por idiomas:', item.title)
-      // La siguiente calidad del mismo episodio, si hay: el 720p no se
-      // pierde porque su 1080p no pasara el filtro.
       const next = nextOfCore(item.core, item.rank)
       if (next) queue.push(next)
       continue
@@ -883,8 +752,6 @@ async function checkGroup(chatId, groupKey, fetchRssFn = fetchRss) {
 
     try {
       const outcome = await runExclusive(async () => {
-        // Ya dentro del carril: se revisa el estado de nuevo por si
-        // mientras esperaba se apagó el grupo o ya se mandó a mano.
         const sub = subOf(loadState(), chatId)
         if (!sub || !sub.groups[groupKey]) return 'off'
         if (sub.seen[groupKey].includes(item.guid) || (sub.sentCores[groupKey][item.core] ?? -1) >= item.rank) return 'dup'
@@ -896,19 +763,27 @@ async function checkGroup(chatId, groupKey, fetchRssFn = fetchRss) {
       if (outcome === 'sent') sent++
     } catch (error) {
       failed++
-      // Se anota el fallo pero NO se marca como visto: a las 6 h se reintenta.
       mutate((state) => {
         const sub = subOf(state, chatId)
-        if (sub) sub.failed[groupKey][item.guid] = Date.now()
+        if (!sub) return
+        const tries = (sub.attempts[groupKey][item.guid] || 0) + 1
+        if (tries >= MAX_FAIL_ATTEMPTS) {
+          pushSeen(sub, groupKey, item.guid)
+          delete sub.failed[groupKey][item.guid]
+          delete sub.attempts[groupKey][item.guid]
+          console.log('[torrent-notify] descartado tras', tries, 'fallos:', item.title)
+          return
+        }
+        sub.failed[groupKey][item.guid] = Date.now()
+        sub.attempts[groupKey][item.guid] = tries
+        const keys = Object.keys(sub.attempts[groupKey])
+        if (keys.length > 200) for (const k of keys.slice(0, keys.length - 200)) delete sub.attempts[groupKey][k]
       })
       console.error('[torrent-notify] falló', item.title, error?.message || error)
     }
   }
   if (aborted) return { sent, skipped: 0, failed }
 
-  // Los candidatos no elegidos (peor calidad que otro del mismo
-  // episodio) también se marcan para no reprocesarlos cada vez.
-  // Los que fallaron (lectura de idiomas o descarga) NO se marcan: se reintentan.
   mutate((state) => {
     const sub = subOf(state, chatId)
     if (!sub) return
@@ -921,9 +796,6 @@ async function checkGroup(chatId, groupKey, fetchRssFn = fetchRss) {
   return { sent, skipped: candidates.length - picked.length, failed }
 }
 
-// Los 10 últimos de un grupo que se pueden bajar (con semillas y con
-// los idiomas permitidos). Para el check manual: incluye los ya
-// enviados, porque es una lista para elegir, no de novedades.
 async function latestGroupItems(groupKey) {
   const groupName = GROUP_MAP[groupKey]
   const items = await fetchRss(groupName)
@@ -931,6 +803,7 @@ async function latestGroupItems(groupKey) {
   for (const item of items) {
     if (matchGroup(item.title) !== groupName) continue
     if (item.seeders === 0) continue
+    if (item.size && (item.size > MAX_TOTAL || (item.size > MAX_SIZE && !isLikelyBatch(item.title)))) continue
     const core = titleCore(item.title)
     if (!core) continue
     const rank = qualityRank(item.title)
@@ -939,8 +812,6 @@ async function latestGroupItems(groupKey) {
   }
   const picked = [...byCore.values()].sort((a, b) => (b.pubDate || 0) - (a.pubDate || 0))
   const out = []
-  // Las páginas de Nyaa se leen de a LANG_CONCURRENCY a la vez (en vez de
-  // una por una) y se conserva el orden de más reciente a más viejo.
   for (let i = 0; i < picked.length && out.length < 10; i += LANG_CONCURRENCY) {
     const batch = picked.slice(i, i + LANG_CONCURRENCY)
     const oks = await Promise.all(batch.map(async (item) => {
@@ -964,8 +835,6 @@ async function checkAll(manual = false) {
       console.log('[torrent-notify] sondeo omitido: socket de WhatsApp no listo')
       return { ...summary, notReady: true }
     }
-    // El RSS se pide una sola vez por grupo y turno, no una por chat
-    // (antes: 4 chats × 3 grupos = 12 peticiones iguales cada 30 s).
     const rssCache = new Map()
     const fetchCached = async (q) => {
       if (!rssCache.has(q)) rssCache.set(q, await fetchRss(q))
@@ -997,9 +866,6 @@ async function checkAll(manual = false) {
 }
 
 function startPoller() {
-  // Sin guarda de "ya iniciado": si el plugin se recarga en caliente, el
-  // módulo nuevo cancela los timers del viejo y toma el control (antes el
-  // sondeo seguía con el código viejo hasta reiniciar el bot).
   runtime.started = true
   if (runtime.timer) clearInterval(runtime.timer)
   const schedule = () => {
@@ -1011,14 +877,10 @@ function startPoller() {
     }, sec * 1000)
     console.log(`[torrent-notify] Poller activo ✓ cada ${formatInterval(sec)}`)
   }
-  // Primer chequeo al arrancar, sin un segundo temporizador de 10 s
-  // (antes el primer sondeo tardaba ~20 s: 10 s del módulo + 10 s de aquí).
   schedule()
   checkAll().catch(e => console.error('[torrent-notify] init:', e?.message || e))
   runtime.reschedule = schedule
 }
-
-// --- Comandos (solo owner, como crunchyroll-notify) ---
 
 const head = () => `*「✦」 𝗧𝗢𝗥𝗥𝗘𝗡𝗧 𝗡𝗢𝗧𝗜𝗙𝗬*`
 
@@ -1037,8 +899,6 @@ function groupsText(groups) {
   return Object.keys(GROUP_MAP).map(k => `${groups[k] ? '✅' : '❌'} ${GROUP_MAP[k]}`).join(' · ')
 }
 
-// varyg/hub/raws on|off — prende o apaga ese grupo en este chat.
-// Empiezan apagados; prender uno crea la suscripción del chat.
 async function runToggle({ msg, args, command, isOwner }) {
   if (!isOwner) return msg.reply('⛔ Solo el dueño puede prender o apagar los grupos.')
   if (!msg.chat.endsWith('@g.us')) return msg.reply('⛔ Estos comandos solo funcionan dentro de un grupo.')
@@ -1051,12 +911,11 @@ async function runToggle({ msg, args, command, isOwner }) {
   const wasOn = !!sub.groups[command]
   sub.groups[command] = action === 'on'
   if (action === 'on' && !wasOn) {
-    // Al prender desde apagado se empieza limpio: el primer sondeo marca
-    // lo que ya hay como visto y no baja lo publicado mientras estuvo off.
     sub.seen[command] = []
     sub.sentCores[command] = {}
     sub.failed[command] = {}
     sub.langFailed[command] = {}
+    sub.attempts[command] = {}
   }
   saveState(state)
   if (action === 'on') {
@@ -1065,7 +924,6 @@ async function runToggle({ msg, args, command, isOwner }) {
   return msg.reply(`${head()}\n> ✅ ${GROUP_MAP[command]} » *Apagado en este grupo.*\n> ✐ ᴀᴄᴛɪᴠᴏs » *${groupsText(sub.groups)}*`)
 }
 
-// Lista nativa con botones (como ytsearch): tocar un episodio lo baja.
 async function sendGroupList(msg, sock, groupKey, usedPrefix, items) {
   const groupName = GROUP_MAP[groupKey]
   const state = loadState()
@@ -1119,8 +977,6 @@ async function sendGroupList(msg, sock, groupKey, usedPrefix, items) {
   await sock.relayMessage(msg.chat, waMsg.message, { messageId: waMsg.key.id, additionalNodes })
 }
 
-// varyg/hub/raws check [1-10] — sin número lista con botones, con
-// número manda ese de los más recientes directamente.
 async function runGroupCheck({ msg, sock, args, command, isOwner, usedPrefix }) {
   if (!isOwner) return msg.reply('⛔ Solo el dueño puede pedir torrents.')
   if (!msg.chat.endsWith('@g.us')) return msg.reply('⛔ Estos comandos solo funcionan dentro de un grupo.')
@@ -1157,7 +1013,6 @@ async function runGroupCheck({ msg, sock, args, command, isOwner, usedPrefix }) 
   }
 }
 
-// tndl — lo que llega al tocar un botón de la lista (interno).
 async function runTndl({ msg, sock, args, isOwner }) {
   if (!isOwner) return msg.reply('⛔ Solo el dueño puede bajar torrents.')
   const guid = cleanText(args[0] || '')

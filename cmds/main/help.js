@@ -1,11 +1,8 @@
-// help.js — Menú de comandos de RemBot-MD, al estilo Rem.
-// Estilo del ejemplo de CID (bot tipo Neko/Zhu Yuan): saludo "¡𝐇𝐨𝐥𝐚! 𝐒𝐨𝐲
-// 𝐑𝐞𝐦", caja de info con ✐ ꒷ꕤ💎ദ, secciones "» ˚୨•(=^●ω●^=)• ⊹",
-// comandos con todos sus alias en negrita y su descripción en "> ...".
-// Portado de YukiBot-MD (cmds/main/help.js + core/system/commands.js):
-// Yuki mostraba un menú estático con arte unicode y variables $prefix/$owner;
-// aquí el menú se construye dinámico desde global.comandos (loader
-// lib/system/cmdsloader.js), sin moment, sin node-fetch y sin la DB de Yuki.
+// help.js — Menú de comandos de RemBot-MD, diseño de CID (2026-12-08):
+// encabezado con ⌗, mención al usuario y al dueño, sección con
+// `.ᐟ❒ 「 `CATEGORÍA` 」 ۶ৎ`, descripción con `> ╰┈➤`, comandos con
+// `*┆* *`alias* _args_` y descripción con `> ╰┈➤`. El menú se construye
+// dinámico desde global.comandos (loader lib/system/cmdsloader.js).
 // El banner y el icono salen del store (lib/system/botstore.js).
 // Crédito: Jhon 𝗖𝗜𝗗.
 
@@ -99,13 +96,13 @@ function splitUsage(description = '') {
 }
 
 const CATEGORY_ALIASES = {
-  grupo: 'grupo',
-  group: 'grupo',
-  descarga: 'descargas',
-  download: 'descargas',
+  grupo: 'group',
+  group: 'group',
+  descarga: 'downloads',
+  download: 'downloads',
   sticker: 'stickers',
-  utilidad: 'utils',
-  herramienta: 'utils',
+  utilidad: 'tools',
+  herramienta: 'tools',
   dueno: 'socket',
   owner: 'socket',
   socket: 'socket',
@@ -185,18 +182,18 @@ async function resolveMedia(value) {
   }
 }
 
-async function sendMenu({ msg, sock, text }) {
+async function sendMenu({ msg, sock, text, mentions = [] }) {
   const settings = getBotSettings()
   const media = await resolveMedia(settings.banner) || await resolveMedia(settings.icon)
   if (sock?.sendMessage) {
     if (media) {
-      await sock.sendMessage(msg.chat, { ...media, caption: text }, { quoted: msg })
+      await sock.sendMessage(msg.chat, { ...media, caption: text, mentions }, { quoted: msg })
     } else {
-      await sock.sendMessage(msg.chat, { text }, { quoted: msg })
+      await sock.sendMessage(msg.chat, { text, mentions }, { quoted: msg })
     }
     return
   }
-  await msg.reply(text)
+  await msg.reply(text, { mentions })
 }
 
 export default {
@@ -207,9 +204,12 @@ export default {
     try {
       const prefix = usedPrefix || getPrefix()
       const settings = getBotSettings()
-      const botName = settings.name || 'RemBot-MD'
       const ownerNumber = String(settings.owner || '').split('@')[0].replace(/\D/g, '')
-      const ownerLine = ownerNumber ? `Jhon 𝗖𝗜𝗗 (@${ownerNumber})` : 'Jhon 𝗖𝗜𝗗'
+      const ownerJid = ownerNumber ? `${ownerNumber}@s.whatsapp.net` : ''
+      const userNumber = String(msg.sender || '').split('@')[0].replace(/\D/g, '')
+      const mentions = [msg.sender, ownerJid].filter(Boolean)
+      const ownerLine = ownerNumber ? `@${ownerNumber}` : 'Jhon 𝗖𝗜𝗗'
+      const userLine = userNumber ? ` Hola, @${userNumber}` : ' Hola'
       const now = new Date()
       const groups = collectCommands()
       const total = [...groups.values()].reduce((sum, list) => sum + list.length, 0)
@@ -220,42 +220,35 @@ export default {
         const found = resolveCategory(filter, groups)
         if (!found) {
           const available = [...groups.keys()].sort().join(', ')
-          return msg.reply(`🌸 *¡Esa categoría no existe!* 💙\n\nCategorías disponibles: *${available}*.\n\nPara ver todo escribe *${prefix}menu* y para filtrar *${prefix}menu <categoría>*. Ejemplo: *${prefix}menu grupo*`)
+          return msg.reply(`> ✖ *Error:* Esa categoría no existe.\n> ✦ Categorías disponibles: *${available}*.\n> ✦ Para ver todo escribe *${prefix}menu* y para filtrar *${prefix}menu <categoría>*. Ejemplo: *${prefix}menu grupo*`)
         }
         categories = [found]
       }
 
-      const header = `¡𝐇𝐨𝐥𝐚! 𝐒𝐨𝐲 𝐑𝐞𝐦 (*${botName}*)
-ᴀǫᴜɪ ᴛɪᴇɴᴇs ʟᴀ ʟɪsᴛᴀ ᴅᴇ ᴄᴏᴍᴀɴᴅᴏs
-╭┈ ↷
-│ ✐ 𝓓𝓮𝓿𝓮𝓵𝓸𝓹𝓮𝓭 𝓫𝔂 Jhon 𝗖𝗜𝗗 💙
-│ ✐ ꒷ꕤ💎ദ ᴄᴏᴍᴀɴᴅᴏs ෴ *${total}*
-│ ✐ ꒷ꕤ💎ദ ᴘʀᴇғɪᴊᴏ ෴ ${prefix}
-│ ✐ ꒷ꕤ💎ദ ᴅᴜᴇñᴏ ෴ *${ownerLine}*
-│ ✐ ꒷ꕤ💎ദ ᴛɪᴇᴍᴘᴏ ᴀᴄᴛɪᴠᴏ ෴ *${formatUptime(process.uptime())}*
-│ ✐ ꒷ꕤ💎ദ ғᴇᴄʜᴀ ෴ *${DATE_FORMAT.format(now)} · ${TIME_FORMAT.format(now)}* (Lima)${settings.link ? `\n│ ✐ ꒷ꕤ💎ദ ᴇɴʟᴀᴄᴇ ෴ ${settings.link}` : ''}${settings.channelName ? `\n│ ✐ ꒷ꕤ💎ദ ᴄᴀɴᴀʟ ෴ *${settings.channelName}*` : ''}${settings.status ? `\n│ ✐ ꒷ꕤ💎ദ ᴇsᴛᴀᴅᴏ ෴ *${settings.status}*` : ''}
-╰─────────────────`
+      const header = `⌗ㅤ\`Usuario:\`${userLine}
+⌗ㅤ\`Comandos:\` ${total}
+⌗ㅤ\`Bot:\` Principal
+⌗ㅤ\`Prefijo:\` *${prefix}*
+⌗ㅤ\`Owner:\` ${ownerLine}`
 
       const sections = categories.map(category => {
         const label = categoryLabel(category)
         const blocks = groups.get(category).map(entry => {
           const { desc, args } = splitUsage(entry.description)
           const aliases = entry.names.map(n => `*${prefix}${n}*`).join(' ')
-          const mark = entry.isOwner ? ' 👑' : ''
           const argsPart = args ? ` _${args}_` : ''
-          const descPart = desc ? `\n> ${shortDescription(desc)}` : ''
-          return `✧ ${aliases}${mark}${argsPart}${descPart}`
+          const descPart = desc ? `\n> ╰┈➤ ${shortDescription(desc)}` : ''
+          return `*┆* ${aliases}${argsPart}${descPart}`
         })
-        return `» ˚୨•(=^●ω●^=)• ⊹ \`${label}\` ⊹\n> ✐ Comandos *${label}* ${categoryDescription(category)}\n\n${blocks.join('\n\n')}`
+        return `.ᐟ❒ㅤㅤㅤㅤ「 \`${label}\` 」ㅤㅤ۶ৎ\n> ╰┈➤ Comandos *${label}* ${categoryDescription(category)}\n\n${blocks.join('\n')}`
       })
 
-      const footer = `🌸・┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈・🌸
-_💙 Escribe *${prefix}menu <categoría>* para ver solo una categoría._
-_🌸 Ejemplo: *${prefix}menu grupo* · *${prefix}menu descargas*_`
-      await sendMenu({ msg, sock, text: `${header}\n\n${sections.join('\n\n')}\n\n${footer}` })
+      const footer = `> ╰┈➤ Escribe *${prefix}menu <categoría>* para ver solo una categoría.
+> ╰┈➤ Ejemplo: *${prefix}menu grupo* · *${prefix}menu descargas*`
+      await sendMenu({ msg, sock, text: `${header}\n\n${sections.join('\n\n')}\n\n${footer}`, mentions })
     } catch (error) {
       console.error('[menu] error:', error?.stack || error)
-      await msg.reply('❎ No pude generar el menú. Inténtalo de nuevo.')
+      await msg.reply('> ✖ *Error:* No pude generar el menú. Inténtalo de nuevo.')
     }
   },
 }

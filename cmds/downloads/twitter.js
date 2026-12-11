@@ -138,16 +138,9 @@ const fmtDate = raw => {
   if (!raw) return null
   const d = new Date(typeof raw === 'number' && raw < 1e12 ? raw * 1000 : raw)
   if (Number.isNaN(d.getTime())) return String(raw)
-  return d.toLocaleString('es', {
-    day: 'numeric',
-    month: 'short',
-    year: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-    timeZone: TIMEZONE,
-    timeZoneName: 'short',
-  })
+  return d
+    .toLocaleDateString('es', { day: 'numeric', month: 'short', year: 'numeric', timeZone: TIMEZONE })
+    .replace(/ (\p{L})/u, (_, c) => ` ${c.toUpperCase()}`)
 }
 
 const fmtDuration = s => {

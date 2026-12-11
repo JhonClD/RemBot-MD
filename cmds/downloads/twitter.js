@@ -5,6 +5,8 @@ import path from 'node:path'
 
 const TIMEOUT = 30_000
 const MAX_LINKS = 3
+const MAX_IMAGES = 20
+const MAX_VIDEOS = 20
 const MAX_VIDEO_BYTES = 50 * 1024 * 1024
 const GIF_MAX_SECONDS = 3
 const TIMEZONE = 'UTC'
@@ -230,8 +232,13 @@ function toContent(item, id, caption) {
 
 async function sendMedia({ sock, msg, items, caption, id }) {
   const opts = { quoted: msg }
-  const album = items.filter(i => i.kind === 'image' || i.kind === 'video')
-  const rest = items.filter(i => !album.includes(i))
+  // Un álbum de imágenes y uno de videos (hasta 20 de cada uno por enlace);
+  // GIFs y documentos pesados van individuales.
+  const albums = [items.filter(i => i.kind === 'image'), items.filter(i => i.kind === 'video')].filter(
+    group => group.length > 1,
+  )
+  const inAlbum = new Set(albums.flat())
+  const rest = items.filter(i => !inAlbum.has(i))
 
   let pending = caption
   const takeCaption = () => {
@@ -240,19 +247,18 @@ async function sendMedia({ sock, msg, items, caption, id }) {
     return c
   }
 
-  if (album.length > 1) {
+  for (const album of albums) {
+    const hadCaption = pending !== undefined
     try {
       await sock.sendMessage(msg.chat, { album: album.map(it => toContent(it, id, takeCaption())) }, opts)
     } catch (error) {
       console.error('[twitter] álbum no disponible, envío individual:', error?.message || error)
-      pending = caption
+      if (hadCaption) pending = caption
       for (const it of album) {
         await sock.sendMessage(msg.chat, toContent(it, id, takeCaption()), opts)
         await sleep(500)
       }
     }
-  } else {
-    rest.unshift(...album)
   }
 
   for (const it of rest) {
@@ -267,7 +273,9 @@ async function processLink({ sock, msg, user, id }) {
   if (!data) {
     return msg.reply('*「✦」 𝗧𝗪𝗜𝗧𝗧𝗘𝗥 / 𝗫*\n> ✖ ᴇʀʀᴏʀ » *No pude obtener ese contenido. Puede ser privado o el post no tiene medio descargable.*')
   }
-  const classified = await Promise.all(data.media.slice(0, 4).map(classify))
+  const counts = { image: 0, video: 0, gif: 0 }
+  const capped = data.media.filter(m => counts[m.type]++ < (m.type === 'image' ? MAX_IMAGES : MAX_VIDEOS))
+  const classified = await Promise.all(capped.map(classify))
   const items = await Promise.all(classified.map(item => (item.kind === 'gif' ? prepareGif(item) : item)))
   await sendMedia({ sock, msg, items, caption: buildCaption(data, link, items), id })
 }

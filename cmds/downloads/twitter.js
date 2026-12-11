@@ -16,7 +16,8 @@ const SOURCES = [
     endpoint: ({ user, id }) => `https://api.fxtwitter.com/${user}/status/${id}`,
     extract: res => {
       const t = res?.tweet
-      const all = t?.media?.all
+      const direct = t?.media?.all
+      const all = direct?.length ? direct : t?.quote?.media?.all
       if (!all?.length) return null
       return {
         title: t.text || null,
@@ -26,6 +27,7 @@ const SOURCES = [
         comments: t.replies || null,
         retweets: t.retweets || null,
         views: t.views || null,
+        quoted: !direct?.length,
         media: all
           .map(m => ({ type: kind(m.type), url: m.url, duration: m.duration ?? null }))
           .filter(m => m.url),
@@ -36,7 +38,8 @@ const SOURCES = [
     name: 'VxTwitter',
     endpoint: ({ user, id }) => `https://api.vxtwitter.com/${user}/status/${id}`,
     extract: res => {
-      const list = res?.media_extended
+      const direct = res?.media_extended
+      const list = direct?.length ? direct : res?.qrt?.media_extended
       if (!list?.length) return null
       return {
         title: res.text || null,
@@ -45,6 +48,7 @@ const SOURCES = [
         likes: res.likes || null,
         comments: res.replies || null,
         retweets: res.retweets || null,
+        quoted: !direct?.length,
         media: list
           .map(m => ({
             type: kind(m.type),
@@ -164,6 +168,7 @@ function buildCaption(data, link, items) {
     data.likes && `> ♡ ʟɪᴋᴇs » *${data.likes}*`,
     data.comments && `> ✎ ᴄᴏᴍᴇɴᴛᴀʀɪᴏs » *${data.comments}*`,
     data.retweets && `> ↻ ʀᴇᴛᴡᴇᴇᴛs » *${data.retweets}*`,
+    data.quoted && `> ➥ ɴᴏᴛᴀ » *Media del tweet citado*`,
     `> 🜸 ʟɪɴᴋ » _${link}_`,
   ]
   return lines.filter(Boolean).join('\n')

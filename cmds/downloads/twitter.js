@@ -151,7 +151,7 @@ function buildCaption(data, link, items) {
     items.length > 1 && `> ❏ ᴍᴇᴅɪᴏs » *${items.length}*`,
     duration && `> ⴵ ᴅᴜʀᴀᴄɪóɴ » *${duration}*`,
     data.views && `> ✧ ᴠɪsᴛᴀs » *${data.views}*`,
-    data.likes && `> ♥ ʟɪᴋᴇs » *${data.likes}*`,
+    data.likes && `> ♡ ʟɪᴋᴇs » *${data.likes}*`,
     data.comments && `> ✎ ᴄᴏᴍᴇɴᴛᴀʀɪᴏs » *${data.comments}*`,
     data.retweets && `> ↻ ʀᴇᴛᴡᴇᴇᴛs » *${data.retweets}*`,
     `> 🜸 ʟɪɴᴋ » _${link}_`,

@@ -1,89 +1,250 @@
-// twitter.js — Descargar un video o imagen de Twitter/X.
-// Autor: Jhon 𝗖𝗜𝗗. Solo APIs públicas sin key (Delirius, Zenzxz),
-// probadas en orden hasta que una devuelva el medio.
+const TIMEOUT = 30_000
+const MAX_LINKS = 3
+const MAX_VIDEO_BYTES = 50 * 1024 * 1024
+const GIF_MAX_SECONDS = 3
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36'
 
-const APIS = [
+const TWEET_RE = /(?:https?:\/\/)?(?:www\.|mobile\.)?(?:twitter|x|fxtwitter|vxtwitter|fixupx)\.com\/(\w+)\/status(?:es)?\/(\d+)/i
+
+const sleep = ms => new Promise(r => setTimeout(r, ms))
+const kind = t => (t === 'photo' || t === 'image' ? 'image' : t === 'gif' || t === 'animated_gif' ? 'gif' : 'video')
+
+const SOURCES = [
+  {
+    name: 'FxTwitter',
+    endpoint: ({ user, id }) => `https://api.fxtwitter.com/${user}/status/${id}`,
+    extract: res => {
+      const t = res?.tweet
+      const all = t?.media?.all
+      if (!all?.length) return null
+      return {
+        title: t.text || null,
+        author: t.author?.name || t.author?.screen_name || null,
+        date: t.created_at || null,
+        likes: t.likes || null,
+        comments: t.replies || null,
+        retweets: t.retweets || null,
+        views: t.views || null,
+        media: all
+          .map(m => ({ type: kind(m.type), url: m.url, duration: m.duration ?? null }))
+          .filter(m => m.url),
+      }
+    },
+  },
+  {
+    name: 'VxTwitter',
+    endpoint: ({ user, id }) => `https://api.vxtwitter.com/${user}/status/${id}`,
+    extract: res => {
+      const list = res?.media_extended
+      if (!list?.length) return null
+      return {
+        title: res.text || null,
+        author: res.user_name || res.user_screen_name || null,
+        date: res.date || null,
+        likes: res.likes || null,
+        comments: res.replies || null,
+        retweets: res.retweets || null,
+        media: list
+          .map(m => ({
+            type: kind(m.type),
+            url: m.url,
+            duration: m.duration_millis ? m.duration_millis / 1000 : null,
+          }))
+          .filter(m => m.url),
+      }
+    },
+  },
   {
     name: 'Delirius',
-    endpoint: url => `https://api.delirius.online/download/twitterdl?url=${encodeURIComponent(url)}`,
-    extractor: res => {
+    endpoint: ({ url }) => `https://api.delirius.online/download/twitterdl?url=${encodeURIComponent(url)}`,
+    extract: res => {
       if (!res?.found || !res.media?.length) return null
       return {
-        type: res.type || 'video',
         title: res.info?.text || null,
         author: res.info?.user_name || res.info?.user_screen_name || null,
         date: res.info?.date || null,
-        url: res.media[0]?.url || null,
         likes: res.info?.likes || null,
         comments: res.info?.replies || null,
         retweets: res.info?.retweets || null,
+        media: res.media
+          .map(m => ({ type: kind(m.type || res.type || 'video'), url: m.url, duration: null }))
+          .filter(m => m.url),
       }
     },
   },
   {
     name: 'Zenzxz',
-    endpoint: url => `https://api.zenzxz.my.id/download/twitter?url=${encodeURIComponent(url)}`,
-    extractor: res => {
+    endpoint: ({ url }) => `https://api.zenzxz.my.id/download/twitter?url=${encodeURIComponent(url)}`,
+    extract: res => {
       if (!res?.status || !res.result?.length) return null
-      const hd = res.result.find(x => String(x.quality || '').includes('1080') || String(x.quality || '').includes('HD'))
-      const sd = res.result.find(x => String(x.quality || '').includes('720'))
-      const media = hd || sd || res.result[0]
-      if (!media?.url) return null
-      return { type: 'video', resolution: media.quality || null, url: media.url }
+      const q = x => String(x.quality || '')
+      const best =
+        res.result.find(x => q(x).includes('1080') || q(x).includes('HD')) ||
+        res.result.find(x => q(x).includes('720')) ||
+        res.result[0]
+      if (!best?.url) return null
+      return { media: [{ type: 'video', url: best.url, duration: null }] }
     },
   },
 ]
 
-async function fetchJson(url, timeout = 30000) {
-  const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), timeout)
+async function fetchJson(url, timeout = TIMEOUT) {
+  const res = await fetch(url, {
+    signal: AbortSignal.timeout(timeout),
+    headers: { accept: 'application/json', 'user-agent': UA },
+  })
+  if (!res.ok) throw new Error(`HTTP ${res.status}`)
+  return res.json()
+}
+
+async function getTwitterMedia(ref) {
+  for (const src of SOURCES) {
+    try {
+      const data = src.extract(await fetchJson(src.endpoint(ref)))
+      if (data?.media?.length) return data
+    } catch (error) {
+      console.error(`[twitter] ${src.name} falló:`, error?.message || error)
+    }
+    await sleep(400)
+  }
+  return null
+}
+
+async function getSize(url) {
   try {
-    const res = await fetch(url, { signal: controller.signal, headers: { accept: 'application/json' } })
-    if (!res.ok) throw new Error(`HTTP ${res.status}`)
-    return await res.json()
-  } finally {
-    clearTimeout(timer)
+    const res = await fetch(url, { method: 'HEAD', headers: { 'user-agent': UA }, signal: AbortSignal.timeout(15_000) })
+    const len = Number(res.headers.get('content-length'))
+    if (res.ok && len > 0) return len
+  } catch {}
+  try {
+    const res = await fetch(url, { headers: { 'user-agent': UA, range: 'bytes=0-0' }, signal: AbortSignal.timeout(15_000) })
+    const total = Number(res.headers.get('content-range')?.split('/')[1])
+    res.body?.cancel?.().catch?.(() => {})
+    if (total > 0) return total
+  } catch {}
+  return null
+}
+
+async function classify(item) {
+  if (item.type === 'image') return { ...item, kind: 'image' }
+  const size = await getSize(item.url)
+  if (size && size > MAX_VIDEO_BYTES) return { ...item, size, kind: 'document' }
+  const isGif = item.type === 'gif' || (item.duration != null && item.duration <= GIF_MAX_SECONDS)
+  return { ...item, size, kind: isGif ? 'gif' : 'video' }
+}
+
+const fmtDuration = s => {
+  if (s == null) return null
+  const t = Math.round(s)
+  return `${Math.floor(t / 60)}:${String(t % 60).padStart(2, '0')}`
+}
+
+function buildCaption(data, link, items) {
+  const title = data.title ? (data.title.length > 300 ? `${data.title.slice(0, 300)}…` : data.title) : null
+  const single = items.length === 1 ? items[0] : null
+  const duration = single && single.type !== 'image' ? fmtDuration(single.duration) : null
+  const lines = [
+    '*「✦」 𝗧𝗪𝗜𝗧𝗧𝗘𝗥 / 𝗫*',
+    title && `> ❝ ᴛᴇxᴛᴏ » *${title}*`,
+    data.author && `> ✐ ᴀᴜᴛᴏʀ » *${data.author}*`,
+    data.date && `> ⊞ ғᴇᴄʜᴀ » *${data.date}*`,
+    items.length > 1 && `> ❏ ᴍᴇᴅɪᴏs » *${items.length}*`,
+    duration && `> ⴵ ᴅᴜʀᴀᴄɪóɴ » *${duration}*`,
+    data.views && `> ✧ ᴠɪsᴛᴀs » *${data.views}*`,
+    data.likes && `> ♥ ʟɪᴋᴇs » *${data.likes}*`,
+    data.comments && `> ✎ ᴄᴏᴍᴇɴᴛᴀʀɪᴏs » *${data.comments}*`,
+    data.retweets && `> ↻ ʀᴇᴛᴡᴇᴇᴛs » *${data.retweets}*`,
+    `> 🜸 ʟɪɴᴋ » _${link}_`,
+  ]
+  return lines.filter(Boolean).join('\n')
+}
+
+function toContent(item, id, caption) {
+  const cap = caption ? { caption } : {}
+  switch (item.kind) {
+    case 'image':
+      return { image: { url: item.url }, ...cap }
+    case 'gif':
+      return { video: { url: item.url }, mimetype: 'video/mp4', gifPlayback: true, ...cap }
+    case 'document':
+      return { document: { url: item.url }, mimetype: 'video/mp4', fileName: `twitter_${id}.mp4`, ...cap }
+    default:
+      return { video: { url: item.url }, mimetype: 'video/mp4', fileName: `twitter_${id}.mp4`, ...cap }
   }
 }
 
-async function getTwitterMedia(url) {
-  for (const api of APIS) {
-    try {
-      const result = api.extractor(await fetchJson(api.endpoint(url)))
-      if (result?.url) return result
-    } catch (error) {
-      console.error(`[twitter] ${api.name} falló:`, error?.message || error)
-    }
-    await new Promise(r => setTimeout(r, 500))
+async function sendMedia({ sock, msg, items, caption, id }) {
+  const opts = { quoted: msg }
+  const album = items.filter(i => i.kind === 'image' || i.kind === 'video')
+  const rest = items.filter(i => !album.includes(i))
+
+  let pending = caption
+  const takeCaption = () => {
+    const c = pending
+    pending = undefined
+    return c
   }
-  return null
+
+  if (album.length > 1) {
+    try {
+      await sock.sendMessage(msg.chat, { album: album.map(it => toContent(it, id, takeCaption())) }, opts)
+    } catch (error) {
+      console.error('[twitter] álbum no disponible, envío individual:', error?.message || error)
+      pending = caption
+      for (const it of album) {
+        await sock.sendMessage(msg.chat, toContent(it, id, takeCaption()), opts)
+        await sleep(500)
+      }
+    }
+  } else {
+    rest.unshift(...album)
+  }
+
+  for (const it of rest) {
+    await sock.sendMessage(msg.chat, toContent(it, id, takeCaption()), opts)
+    await sleep(500)
+  }
+}
+
+async function processLink({ sock, msg, user, id }) {
+  const link = `https://x.com/${user}/status/${id}`
+  const data = await getTwitterMedia({ user, id, url: link })
+  if (!data) {
+    return msg.reply('*「✦」 𝗧𝗪𝗜𝗧𝗧𝗘𝗥 / 𝗫*\n> ✖ ᴇʀʀᴏʀ » *No pude obtener ese contenido. Puede ser privado o el post no tiene medio descargable.*')
+  }
+  const items = await Promise.all(data.media.slice(0, 4).map(classify))
+  await sendMedia({ sock, msg, items, caption: buildCaption(data, link, items), id })
 }
 
 export default {
   command: ['twitter', 'x'],
   category: 'downloads',
-  description: 'Descarga un video o imagen de Twitter/X. Uso: `x <enlace del post>.',
+  description: 'Descarga videos, imágenes y GIFs de Twitter/X (hasta 3 enlaces). Uso: `x <enlace del post>`',
   run: async ({ msg, sock, args, usedPrefix }) => {
     if (!args[0]) {
       return msg.reply(`*「✦」 𝗧𝗪𝗜𝗧𝗧𝗘𝗥 / 𝗫*\n> ✐ ᴜsᴏ » *${usedPrefix}x <enlace de Twitter/X>*\n> ❝ ᴇᴊᴇᴍᴘʟᴏ » _${usedPrefix}x https://x.com/usuario/status/123456789_`)
     }
-    if (!/(twitter|x)\.com\/\w+\/status\//.test(args[0])) {
+
+    const seen = new Set()
+    const refs = []
+    for (const a of args) {
+      const m = a.match(TWEET_RE)
+      if (m && !seen.has(m[2])) {
+        seen.add(m[2])
+        refs.push({ user: m[1], id: m[2] })
+      }
+    }
+    if (!refs.length) {
       return msg.reply('*「✦」 𝗧𝗪𝗜𝗧𝗧𝗘𝗥 / 𝗫*\n> ✖ ᴇʀʀᴏʀ » *Ese enlace no parece de Twitter/X. Revisa que sea un post con video o imagen.*')
     }
-    try {
-      const data = await getTwitterMedia(args[0])
-      if (!data) return msg.reply('*「✦」 𝗧𝗪𝗜𝗧𝗧𝗘𝗥 / 𝗫*\n> ✖ ᴇʀʀᴏʀ » *No pude obtener ese contenido. Puede ser privado o el post no tiene medio descargable.*')
-      const caption = `*「✦」 𝗧𝗪𝗜𝗧𝗧𝗘𝗥 / 𝗫*${data.title ? `\n> ❝ ᴛᴇxᴛᴏ » *${data.title}*` : ''}${data.author ? `\n> ✐ ᴀᴜᴛᴏʀ » *${data.author}*` : ''}${data.date ? `\n> ⊞ ғᴇᴄʜᴀ » *${data.date}*` : ''}${data.duration ? `\n> ⴵ ᴅᴜʀᴀᴄɪóɴ » *${data.duration}*` : ''}${data.resolution ? `\n> ✰ ʀᴇsᴏʟᴜᴄɪóɴ » *${data.resolution}*` : ''}${data.views ? `\n> ✧ ᴠɪsᴛᴀs » *${data.views}*` : ''}${data.likes ? `\n> ♥ ʟɪᴋᴇs » *${data.likes}*` : ''}${data.comments ? `\n> ✎ ᴄᴏᴍᴇɴᴛᴀʀɪᴏs » *${data.comments}*` : ''}${data.retweets ? `\n> ↻ ʀᴇᴛᴡᴇᴇᴛs » *${data.retweets}*` : ''}\n> 🜸 ʟɪɴᴋ » _${args[0]}_`
-      if (data.type === 'video') {
-        await sock.sendMessage(msg.chat, { video: { url: data.url }, caption, mimetype: 'video/mp4', fileName: 'twitter.mp4' }, { quoted: msg })
-      } else if (data.type === 'image') {
-        await sock.sendMessage(msg.chat, { image: { url: data.url }, caption }, { quoted: msg })
-      } else {
-        throw new Error('Contenido no soportado.')
+
+    for (const ref of refs.slice(0, MAX_LINKS)) {
+      try {
+        await processLink({ sock, msg, ...ref })
+      } catch (error) {
+        console.error('[twitter] error:', error?.stack || error)
+        await msg.reply('*「✦」 𝗧𝗪𝗜𝗧𝗧𝗘𝗥 / 𝗫*\n> ✖ ᴇʀʀᴏʀ » *No pude descargar ese contenido de Twitter/X. Inténtalo más tarde.*')
       }
-    } catch (error) {
-      console.error('[twitter] error:', error?.stack || error)
-      await msg.reply('*「✦」 𝗧𝗪𝗜𝗧𝗧𝗘𝗥 / 𝗫*\n> ✖ ᴇʀʀᴏʀ » *No pude descargar ese contenido de Twitter/X. Inténtalo más tarde.*')
     }
   },
 }

@@ -1,3 +1,8 @@
+import { execFile } from 'node:child_process'
+import fs from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+
 const TIMEOUT = 30_000
 const MAX_LINKS = 3
 const MAX_VIDEO_BYTES = 50 * 1024 * 1024
@@ -138,6 +143,35 @@ async function classify(item) {
   return { ...item, size, kind: isGif ? 'gif' : 'video' }
 }
 
+const execFileP = (cmd, args) =>
+  new Promise((resolve, reject) => execFile(cmd, args, (err, stdout) => (err ? reject(err) : resolve(stdout))))
+
+// WhatsApp congela los GIF de Twitter enviados por URL (llegan quietos y no
+// reproducen). Se descargan, se remuxean con faststart y se envían como buffer
+// con la duración real, igual que hace el plugin de stickers.
+async function prepareGif(item) {
+  const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  const tmpIn = path.join(os.tmpdir(), `tw-gif-${stamp}.mp4`)
+  const tmpOut = path.join(os.tmpdir(), `tw-gif-${stamp}-out.mp4`)
+  try {
+    const res = await fetch(item.url, { headers: { 'user-agent': UA }, signal: AbortSignal.timeout(TIMEOUT) })
+    if (!res.ok) return item
+    await fs.writeFile(tmpIn, Buffer.from(await res.arrayBuffer()))
+    await execFileP('ffmpeg', ['-y', '-v', 'error', '-i', tmpIn, '-c', 'copy', '-movflags', '+faststart', tmpOut])
+    const buffer = await fs.readFile(tmpOut)
+    const probe = await execFileP('ffprobe', ['-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', tmpOut]).catch(() => '')
+    const seconds = Number.parseFloat(probe)
+    const valid = Number.isFinite(seconds) && seconds > 0
+    return { ...item, buffer, seconds: valid ? Math.round(seconds) : undefined, duration: valid ? seconds : item.duration }
+  } catch (error) {
+    console.error('[twitter] no pude preparar el GIF, envío por URL:', error?.message || error)
+    return item
+  } finally {
+    await fs.unlink(tmpIn).catch(() => {})
+    await fs.unlink(tmpOut).catch(() => {})
+  }
+}
+
 const fmtDate = raw => {
   if (!raw) return null
   const d = new Date(typeof raw === 'number' && raw < 1e12 ? raw * 1000 : raw)
@@ -180,7 +214,13 @@ function toContent(item, id, caption) {
     case 'image':
       return { image: { url: item.url }, ...cap }
     case 'gif':
-      return { video: { url: item.url }, mimetype: 'video/mp4', gifPlayback: true, ...cap }
+      return {
+        video: item.buffer || { url: item.url },
+        mimetype: 'video/mp4',
+        gifPlayback: true,
+        ...(item.seconds ? { seconds: item.seconds } : {}),
+        ...cap,
+      }
     case 'document':
       return { document: { url: item.url }, mimetype: 'video/mp4', fileName: `twitter_${id}.mp4`, ...cap }
     default:
@@ -227,7 +267,8 @@ async function processLink({ sock, msg, user, id }) {
   if (!data) {
     return msg.reply('*「✦」 𝗧𝗪𝗜𝗧𝗧𝗘𝗥 / 𝗫*\n> ✖ ᴇʀʀᴏʀ » *No pude obtener ese contenido. Puede ser privado o el post no tiene medio descargable.*')
   }
-  const items = await Promise.all(data.media.slice(0, 4).map(classify))
+  const classified = await Promise.all(data.media.slice(0, 4).map(classify))
+  const items = await Promise.all(classified.map(item => (item.kind === 'gif' ? prepareGif(item) : item)))
   await sendMedia({ sock, msg, items, caption: buildCaption(data, link, items), id })
 }
 

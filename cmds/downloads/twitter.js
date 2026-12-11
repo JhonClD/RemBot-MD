@@ -2,6 +2,7 @@ const TIMEOUT = 30_000
 const MAX_LINKS = 3
 const MAX_VIDEO_BYTES = 50 * 1024 * 1024
 const GIF_MAX_SECONDS = 3
+const TIMEZONE = 'UTC'
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36'
 
 const TWEET_RE = /(?:https?:\/\/)?(?:www\.|mobile\.)?(?:twitter|x|fxtwitter|vxtwitter|fixupx)\.com\/(\w+)\/status(?:es)?\/(\d+)/i
@@ -133,6 +134,22 @@ async function classify(item) {
   return { ...item, size, kind: isGif ? 'gif' : 'video' }
 }
 
+const fmtDate = raw => {
+  if (!raw) return null
+  const d = new Date(typeof raw === 'number' && raw < 1e12 ? raw * 1000 : raw)
+  if (Number.isNaN(d.getTime())) return String(raw)
+  return d.toLocaleString('es', {
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+    timeZone: TIMEZONE,
+    timeZoneName: 'short',
+  })
+}
+
 const fmtDuration = s => {
   if (s == null) return null
   const t = Math.round(s)
@@ -147,7 +164,7 @@ function buildCaption(data, link, items) {
     '*「✦」 𝗧𝗪𝗜𝗧𝗧𝗘𝗥 / 𝗫*',
     title && `> ❝ ᴛᴇxᴛᴏ » *${title}*`,
     data.author && `> ✐ ᴀᴜᴛᴏʀ » *${data.author}*`,
-    data.date && `> ⊞ ғᴇᴄʜᴀ » *${data.date}*`,
+    fmtDate(data.date) && `> ⊞ ғᴇᴄʜᴀ » *${fmtDate(data.date)}*`,
     items.length > 1 && `> ❏ ᴍᴇᴅɪᴏs » *${items.length}*`,
     duration && `> ⴵ ᴅᴜʀᴀᴄɪóɴ » *${duration}*`,
     data.views && `> ✧ ᴠɪsᴛᴀs » *${data.views}*`,

@@ -11,7 +11,7 @@ import {
   stickerToMedia,
   convertGifOrMedia,
   extractAudioToMp3,
-} from '../lib/exif.js';
+} from '../../lib/exif.js';
 
 export const MAX_INPUT_BYTES = 60 * 1024 * 1024; // 60 MB
 const PAIRING_TTL_MS = 2 * 60 * 1000;

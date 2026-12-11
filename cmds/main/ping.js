@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { performance } from 'node:perf_hooks'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
-const REPO_ROOT = path.resolve(__dirname, '..')
+const REPO_ROOT = path.resolve(__dirname, '..', '..')
 const IMAGE_PATH = path.join(REPO_ROOT, 'assets', 'rem-host.png')
 
 const BAR_LENGTH = 10

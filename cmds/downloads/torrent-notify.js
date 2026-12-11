@@ -12,7 +12,7 @@ import { proto, generateWAMessageFromContent } from 'baileys'
 const execFileAsync = promisify(execFile)
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
-const BOT_ROOT = path.resolve(__dirname, '..')
+const BOT_ROOT = path.resolve(__dirname, '..', '..')
 
 const ALLOWED_GROUPS = ['VARYG', 'ToonsHub', 'Erai-raws']
 const GROUP_MAP = { varyg: 'VARYG', hub: 'ToonsHub', raws: 'Erai-raws' }

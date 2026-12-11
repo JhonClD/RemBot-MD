@@ -4,7 +4,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const execFileAsync = promisify(execFile)
-const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
 const pullState = globalThis.__rembotGitPullState ??= { running: false }
 
 const HEADING = '⚙️ ⟨ 𝗥𝗲𝗺 - 𝗨𝗣𝗗𝗔𝗧𝗘 ⟩'

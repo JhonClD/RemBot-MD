@@ -101,9 +101,11 @@ const SOURCES = [
 ]
 
 async function fetchJson(url, timeout = TIMEOUT) {
+  // Sin User-Agent de navegador: VxTwitter responde 403 cuando el UA dice
+  // Chrome pero la conexión es de Node (huella TLS no coincide).
   const res = await fetch(url, {
     signal: AbortSignal.timeout(timeout),
-    headers: { accept: 'application/json', 'user-agent': UA },
+    headers: { accept: 'application/json' },
   })
   if (!res.ok) throw new Error(`HTTP ${res.status}`)
   return res.json()

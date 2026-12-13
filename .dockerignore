@@ -1,0 +1,15 @@
+.env
+.env.*
+!.env.example
+node_modules/
+Sessions/
+session/
+auth_info_baileys/
+*.log
+*.db
+database.json
+*.sqlite
+lib/system/tmp/*
+lib/system/botstore.json
+lib/yt-dlp
+lib/cookies.txt

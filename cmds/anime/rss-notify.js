@@ -11,6 +11,7 @@ const RSS_BAK_PATH = path.join(RSS_DIR, 'feeds.json.bak')
 fs.mkdirSync(RSS_DIR, { recursive: true })
 try { fs.chmodSync(RSS_DIR, 0o700) } catch {}
 let rssDb = null
+let rssDbBlocked = false
 
 function readDbFile(file) {
   const parsed = JSON.parse(fs.readFileSync(file, 'utf8'))
@@ -28,11 +29,14 @@ function loadRssDb() {
     try {
       rssDb = readDbFile(RSS_BAK_PATH)
       console.warn(`[RSS] feeds.json ilegible (${e.message}); recuperado desde feeds.json.bak`)
+      try { fs.copyFileSync(RSS_BAK_PATH, RSS_DB_PATH) } catch {}
     } catch {
       if (fs.existsSync(RSS_DB_PATH)) {
         const quarantine = `${RSS_DB_PATH}.corrupto-${Date.now()}`
         try { fs.renameSync(RSS_DB_PATH, quarantine) } catch {}
         console.error(`[RSS] feeds.json corrupto sin respaldo; apartado en ${quarantine}`)
+        // Sin recuperación no se escribe nada: guardar {} borraría los feeds.
+        rssDbBlocked = true
       }
       rssDb = {}
     }
@@ -41,11 +45,13 @@ function loadRssDb() {
 }
 
 function saveRssDb() {
+  if (rssDbBlocked) throw new Error('base RSS corrupta sin respaldo; guardado bloqueado')
   const temp = `${RSS_DB_PATH}.tmp-${process.pid}`
   fs.writeFileSync(temp, JSON.stringify(loadRssDb(), null, 2), 'utf8')
   try { fs.chmodSync(temp, 0o600) } catch {}
-  // Respaldo de la versión anterior buena antes de reemplazar.
-  try { if (fs.existsSync(RSS_DB_PATH)) fs.copyFileSync(RSS_DB_PATH, RSS_BAK_PATH) } catch {}
+  // Respaldo solo si el principal actual es válido: nunca pisar el .bak
+  // bueno con un archivo corrupto.
+  try { readDbFile(RSS_DB_PATH); fs.copyFileSync(RSS_DB_PATH, RSS_BAK_PATH) } catch {}
   fs.renameSync(temp, RSS_DB_PATH)
 }
 
@@ -355,12 +361,13 @@ async function fetchFeed(url) {
       const title   = txt($(el).find('title').first())
       const link    = $(el).find('link[rel="alternate"]').attr('href') ||
                       $(el).find('link').first().attr('href') || extractLink(el)
-      const guid    = txt($(el).find('id').first()) || link
+      const altGuid = txt($(el).find('id').first())
+      const guid    = link || altGuid
       const pubDate = txt($(el).find('published').first()) || txt($(el).find('updated').first())
       const content = txt($(el).find('content').first()) || txt($(el).find('summary').first())
       const desc    = extractDesc(el, content)
       const { img, images, video } = extractMedia(el, content)
-      if (title && guid) items.push({ title, link, guid, pubDate, img, images, video, desc })
+      if (title && guid) items.push({ title, link, guid, altGuid, pubDate, img, images, video, desc })
     })
   }
 
@@ -459,7 +466,7 @@ async function sendItem(conn, chatId, feed, item, index = 0, total = 0) {
 if (!global._rssPoller) global._rssPoller = { started: false, timer: null, initTimer: null, running: false }
 
 async function checkAllFeeds() {
-  if (global._rssPoller.running) return
+  if (global._rssPoller.running) return 'already-running'
   global._rssPoller.running = true
   let dbDirty = false
 
@@ -504,32 +511,51 @@ async function checkAllFeeds() {
         }
 
         const seen     = new Set(feed.seenGuids)
-        // Pendientes de ticks anteriores primero, luego novedades, sin duplicar.
-        // altGuid: identidad anterior al cambio, para no reenviar el historial.
-        const pending  = Array.isArray(feed.pendingItems) ? feed.pendingItems : []
-        const fresh    = items.filter(i => !seen.has(i.guid) && !(i.altGuid && seen.has(i.altGuid)) && !pending.some(p => p.guid === i.guid))
-        const queue    = [...pending, ...fresh]
-        if (!queue.length) { dbDirty = true; continue }
+        const aliases  = i => [i.guid, i.altGuid, i.link].filter(Boolean)
+        const isSeen   = i => aliases(i).some(a => seen.has(a))
+        // Pendientes primero (fusionados con la versión actual del feed),
+        // luego novedades; deduplicado por guid/altGuid/link.
+        const byAlias  = new Map()
+        for (const i of items) for (const a of aliases(i)) byAlias.set(a, i)
+        const pending  = (Array.isArray(feed.pendingItems) ? feed.pendingItems : [])
+          .map(p => ({ ...(byAlias.get(p.guid) || byAlias.get(p.altGuid) || byAlias.get(p.link) || p), attempts: p.attempts || 0, nextRetryAt: p.nextRetryAt || 0 }))
+        const fresh    = items.filter(i => !isSeen(i))
+        const queuedAliases = new Set()
+        const queue    = []
+        for (const i of [...pending, ...fresh]) {
+          if (isSeen(i) || aliases(i).some(a => queuedAliases.has(a))) continue
+          aliases(i).forEach(a => queuedAliases.add(a))
+          queue.push(i)
+        }
+        if (!queue.length) { feed.pendingItems = []; dbDirty = true; continue }
 
-        const toSend = queue.slice(0, MAX_SEND_PER_TICK)
-        const rest   = queue.slice(MAX_SEND_PER_TICK)
+        // Los que aún esperan reintento no bloquean a los demás.
+        const now    = Date.now()
+        const due    = queue.filter(i => !i.nextRetryAt || i.nextRetryAt <= now)
+        const toSend = due.slice(0, MAX_SEND_PER_TICK)
+        const rest   = queue.filter(i => !toSend.includes(i))
         const sent   = []
         const failed = []
 
         for (let k = 0; k < toSend.length; k++) {
+          // Pausar o borrar el feed durante la revisión lo detiene ya.
+          if (feed.paused || !feedsOf(chatId).includes(feed)) { rest.unshift(...toSend.slice(k)); break }
           try {
             await sendItem(conn, chatId, feed, toSend[k], k + 1, toSend.length)
             sent.push(toSend[k].guid)
+            feed.lastSendError = ''
             await new Promise(r => setTimeout(r, SEND_DELAY_MS))
           } catch (e) {
             console.error(`[RSS Send] ${chatId}:`, e.message)
-            failed.push(toSend[k])
+            feed.lastSendError = e.message
+            const attempts = (toSend[k].attempts || 0) + 1
+            failed.push({ ...toSend[k], attempts, nextRetryAt: Date.now() + Math.min(60, 2 ** attempts) * 60_000 })
           }
         }
 
         // Solo lo enviado bien se marca visto. Lo que falló y el excedente
-        // quedan en cola para el siguiente tick: ya no se pierden noticias.
-        feed.pendingItems = [...failed, ...rest].slice(0, 50)
+        // quedan en cola sin corte: ya no se pierden noticias.
+        feed.pendingItems = [...rest, ...failed]
         feed.seenGuids = [...sent, ...feed.seenGuids].slice(0, MAX_SEEN_GUIDS)
         dbDirty = true
         // Guardar ya, no al final de todos los feeds: si el bot se cae a
@@ -598,10 +624,24 @@ function pickFeed(feeds, arg) {
   return { idx: n, feed: feeds[n] }
 }
 
+const _addLocks = new Map()
 async function doAdd(m, feeds, canManage, usedPrefix, url) {
+  const chatId = m.chat
+  while (_addLocks.get(chatId)) await _addLocks.get(chatId)
+  let release
+  _addLocks.set(chatId, new Promise(r => { release = r }))
+  try { return await doAddLocked(m, feeds, canManage, usedPrefix, url) }
+  finally { _addLocks.delete(chatId); release() }
+}
+
+function normalizeFeedUrl(u) {
+  try { const x = new URL(u); x.hash = ''; return x.href.replace(/\/+$/, '').toLowerCase() } catch { return String(u).toLowerCase() }
+}
+
+async function doAddLocked(m, feeds, canManage, usedPrefix, url) {
   if (!canManage) return m.reply('⛔ Solo administradores.')
   if (!isHttpUrl(url)) return m.reply(`Ejemplo: *${usedPrefix}rss <url>*`)
-  if (feeds.some(f => f.url === url)) return m.reply('⚠️ Ya está en la lista.')
+  if (feeds.some(f => normalizeFeedUrl(f.url) === normalizeFeedUrl(url))) return m.reply('⚠️ Ya está en la lista.')
   if (feeds.length >= MAX_FEEDS_PER_CHAT) return m.reply(`⚠️ Límite alcanzado (${MAX_FEEDS_PER_CHAT}).`)
   await m.reply('⏳ Verificando...')
   try {
@@ -726,7 +766,8 @@ let handler = async ({ msg: m, sock: conn, text, usedPrefix, isOwner }) => {
       const pending = Array.isArray(f.pendingItems) ? f.pendingItems.length : 0
       msg += `*${i + 1}.* ${capitalize(f.label)}${f.paused ? ' ⏸️' : ''}\n   🔗 ${f.url}\n`
       if (pending) msg += `   📬 ${pending} noticia(s) en cola\n`
-      if (f.lastError) msg += `   ⚠️ Último error: ${f.lastError}\n`
+      if (f.lastError) msg += `   ⚠️ Error de lectura: ${f.lastError}\n`
+      if (f.lastSendError) msg += `   ⚠️ Error de envío: ${f.lastSendError}\n`
     })
     return m.reply(msg)
   }
@@ -755,7 +796,8 @@ let handler = async ({ msg: m, sock: conn, text, usedPrefix, isOwner }) => {
   if (sub === 'check') {
     if (!canManage) return m.reply('⛔ Solo administradores.')
     await m.reply('🔄 Buscando novedades...')
-    await checkAllFeeds()
+    const result = await checkAllFeeds()
+    if (result === 'already-running') return m.reply('⏳ Ya había una revisión en curso; espera a que termine.')
     return m.reply('✅ Listo. Solo se enviaron items nuevos.')
   }
 

@@ -7,17 +7,35 @@ const cheerio = require('cheerio')
 
 const RSS_DIR = path.resolve('lib/system/tmp/rss-notify')
 const RSS_DB_PATH = path.join(RSS_DIR, 'feeds.json')
+const RSS_BAK_PATH = path.join(RSS_DIR, 'feeds.json.bak')
 fs.mkdirSync(RSS_DIR, { recursive: true })
 try { fs.chmodSync(RSS_DIR, 0o700) } catch {}
 let rssDb = null
 
+function readDbFile(file) {
+  const parsed = JSON.parse(fs.readFileSync(file, 'utf8'))
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('formato inválido')
+  return parsed
+}
+
 function loadRssDb() {
   if (rssDb) return rssDb
   try {
-    const parsed = JSON.parse(fs.readFileSync(RSS_DB_PATH, 'utf8'))
-    rssDb = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
-  } catch {
-    rssDb = {}
+    rssDb = readDbFile(RSS_DB_PATH)
+  } catch (e) {
+    // Antes: cualquier error de lectura arrancaba vacío y el siguiente
+    // guardado borraba todos los feeds ("desaparecen de la nada").
+    try {
+      rssDb = readDbFile(RSS_BAK_PATH)
+      console.warn(`[RSS] feeds.json ilegible (${e.message}); recuperado desde feeds.json.bak`)
+    } catch {
+      if (fs.existsSync(RSS_DB_PATH)) {
+        const quarantine = `${RSS_DB_PATH}.corrupto-${Date.now()}`
+        try { fs.renameSync(RSS_DB_PATH, quarantine) } catch {}
+        console.error(`[RSS] feeds.json corrupto sin respaldo; apartado en ${quarantine}`)
+      }
+      rssDb = {}
+    }
   }
   return rssDb
 }
@@ -26,6 +44,8 @@ function saveRssDb() {
   const temp = `${RSS_DB_PATH}.tmp-${process.pid}`
   fs.writeFileSync(temp, JSON.stringify(loadRssDb(), null, 2), 'utf8')
   try { fs.chmodSync(temp, 0o600) } catch {}
+  // Respaldo de la versión anterior buena antes de reemplazar.
+  try { if (fs.existsSync(RSS_DB_PATH)) fs.copyFileSync(RSS_DB_PATH, RSS_BAK_PATH) } catch {}
   fs.renameSync(temp, RSS_DB_PATH)
 }
 
@@ -303,7 +323,11 @@ async function fetchFeed(url) {
     return desc1 || desc2
   }
 
-  const extractGuid = (el, link) => txt($(el).find('guid').first()) || link || ''
+  const extractGuid = (el, link) => {
+    const guid = txt($(el).find('guid').first())
+    // El link es lo más estable entre lecturas; el guid solo si no hay link.
+    return link || guid || ''
+  }
   const extractDate = el => {
     const raw     = $.html(el)
     const pubDate = txt($(el).find('pubDate').first())
@@ -318,11 +342,12 @@ async function fetchFeed(url) {
     const title   = txt($(el).find('title').first())
     const link    = extractLink(el)
     const guid    = extractGuid(el, link) || link
+    const altGuid = txt($(el).find('guid').first())
     const pubDate = extractDate(el)
     const descTxt = txt($(el).find('description').first())
     const desc    = extractDesc(el, descTxt)
     const { img, images, video } = extractMedia(el, descTxt)
-    if (title && guid) items.push({ title, link, guid, pubDate, img, images, video, desc })
+    if (title && guid) items.push({ title, link, guid, altGuid, pubDate, img, images, video, desc })
   })
 
   if (!items.length) {
@@ -460,38 +485,56 @@ async function checkAllFeeds() {
         if (!items.length) continue
       } catch (e) {
         if (e.code !== 'ECONNRESET') console.error(`[RSS Error] ${url}:`, e.message)
+        for (const { feed } of subscribers) {
+          feed.lastCheckAt = Date.now()
+          feed.lastError = e.message
+        }
+        dbDirty = true
         continue
       }
 
       for (const { chatId, feed } of subscribers) {
+        feed.lastCheckAt = Date.now()
+        feed.lastError = ''
         if (!Array.isArray(feed.seenGuids) || !feed.seenGuids.length) {
+          // Primera vez (o estado perdido): sembrar sin enviar el historial.
           feed.seenGuids = items.map(i => i.guid).slice(0, MAX_SEEN_GUIDS)
           dbDirty = true
           continue
         }
 
         const seen     = new Set(feed.seenGuids)
-        const newItems = items.filter(i => !seen.has(i.guid))
-        if (!newItems.length) continue
+        // Pendientes de ticks anteriores primero, luego novedades, sin duplicar.
+        // altGuid: identidad anterior al cambio, para no reenviar el historial.
+        const pending  = Array.isArray(feed.pendingItems) ? feed.pendingItems : []
+        const fresh    = items.filter(i => !seen.has(i.guid) && !(i.altGuid && seen.has(i.altGuid)) && !pending.some(p => p.guid === i.guid))
+        const queue    = [...pending, ...fresh]
+        if (!queue.length) { dbDirty = true; continue }
 
-        const toSend   = newItems.slice(0, MAX_SEND_PER_TICK)
-        const overflow = newItems.slice(MAX_SEND_PER_TICK).map(i => i.guid)
+        const toSend = queue.slice(0, MAX_SEND_PER_TICK)
+        const rest   = queue.slice(MAX_SEND_PER_TICK)
+        const sent   = []
+        const failed = []
 
         for (let k = 0; k < toSend.length; k++) {
           try {
             await sendItem(conn, chatId, feed, toSend[k], k + 1, toSend.length)
+            sent.push(toSend[k].guid)
             await new Promise(r => setTimeout(r, SEND_DELAY_MS))
           } catch (e) {
             console.error(`[RSS Send] ${chatId}:`, e.message)
+            failed.push(toSend[k])
           }
         }
 
-        feed.seenGuids = [
-          ...toSend.map(i => i.guid),
-          ...overflow,
-          ...feed.seenGuids
-        ].slice(0, MAX_SEEN_GUIDS)
+        // Solo lo enviado bien se marca visto. Lo que falló y el excedente
+        // quedan en cola para el siguiente tick: ya no se pierden noticias.
+        feed.pendingItems = [...failed, ...rest].slice(0, 50)
+        feed.seenGuids = [...sent, ...feed.seenGuids].slice(0, MAX_SEEN_GUIDS)
         dbDirty = true
+        // Guardar ya, no al final de todos los feeds: si el bot se cae a
+        // mitad del tick, lo enviado no se repite al volver.
+        try { saveRssDb() } catch (e) { console.error('[RSS] save error:', e.message) }
       }
     }
   } finally {
@@ -680,7 +723,10 @@ let handler = async ({ msg: m, sock: conn, text, usedPrefix, isOwner }) => {
     if (!feeds.length) return m.reply(`❌ No hay feeds.\nAgrega uno con *${usedPrefix}rss <url>*`)
     let msg = `📋 *Feeds (${feeds.length}/${MAX_FEEDS_PER_CHAT})*\n━━━━━━━━━━━━━━━━\n`
     feeds.forEach((f, i) => {
+      const pending = Array.isArray(f.pendingItems) ? f.pendingItems.length : 0
       msg += `*${i + 1}.* ${capitalize(f.label)}${f.paused ? ' ⏸️' : ''}\n   🔗 ${f.url}\n`
+      if (pending) msg += `   📬 ${pending} noticia(s) en cola\n`
+      if (f.lastError) msg += `   ⚠️ Último error: ${f.lastError}\n`
     })
     return m.reply(msg)
   }

@@ -2,6 +2,8 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
+import { execFile } from 'node:child_process'
+import os from 'node:os'
 const require = createRequire(import.meta.url)
 const cheerio = require('cheerio')
 
@@ -52,25 +54,30 @@ async function getImpit() {
   return _impit
 }
 
-async function fetchLatest() {
-  // ZonaTMO devuelve 403 a axios desde IPs de datacenter; impit imita el TLS de Chrome.
+async function fetchHtml(url, marker) {
+  // ZonaTMO devuelve 403 desde IPs de datacenter; impit imita el TLS de Chrome.
   // Si la IP igual está bloqueada (smolmachines), cae a Firecrawl.
   let data = null
   try {
     const impit = await getImpit()
-    const res = await impit.fetch(`${BASE}/ultimas-subidas`)
+    const res = await impit.fetch(url)
     if (res.ok) data = await res.text()
   } catch {}
-  if (!data || !data.includes('view_uploads')) {
+  if (!data || (marker && !data.includes(marker))) {
     const r = await fetch('https://api.firecrawl.dev/v2/scrape', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...(process.env.FIRECRAWL_API_KEY ? { Authorization: `Bearer ${process.env.FIRECRAWL_API_KEY}` } : {}) },
-      body: JSON.stringify({ url: `${BASE}/ultimas-subidas`, formats: ['html'] }),
+      body: JSON.stringify({ url, formats: ['html'] }),
     })
     const j = await r.json().catch(() => null)
     data = j?.data?.html || null
     if (!data) throw new Error(`ZonaTMO bloqueó la IP y Firecrawl falló (${r.status})`)
   }
+  return data
+}
+
+async function fetchLatest() {
+  const data = await fetchHtml(`${BASE}/ultimas-subidas`, 'view_uploads')
   const $ = cheerio.load(data)
   const items = []
   $('.upload-file-row').each((_, el) => {
@@ -117,14 +124,116 @@ function caption(it) {
   ].join('\n')
 }
 
-async function sendItem(conn, chatId, it) {
-  if (it.cover) {
-    try {
-      await conn.sendMessage(chatId, { image: { url: it.cover }, caption: caption(it) })
-      return
-    } catch {}
+
+// --- PDF del capítulo ---
+const execFileP = (cmd, args) => new Promise((resolve, reject) =>
+  execFile(cmd, args, { timeout: 120_000 }, (e, stdout, stderr) => e ? reject(new Error(stderr || e.message)) : resolve(stdout)))
+
+function jpegSize(buf) {
+  let i = 2
+  while (i < buf.length - 9) {
+    if (buf[i] !== 0xFF) { i++; continue }
+    const marker = buf[i + 1]
+    if (marker >= 0xC0 && marker <= 0xCF && marker !== 0xC4 && marker !== 0xC8 && marker !== 0xCC) {
+      return { height: buf.readUInt16BE(i + 5), width: buf.readUInt16BE(i + 7) }
+    }
+    i += 2 + buf.readUInt16BE(i + 2)
   }
-  await conn.sendMessage(chatId, { text: caption(it) })
+  return { width: 800, height: 1200 }
+}
+
+function buildPdf(jpegs) {
+  const objects = []
+  const add = body => { objects.push(body); return objects.length }
+  const pagesId = 2
+  const pageIds = []
+  const chunks = []
+  // Reservamos 1=Catalog, 2=Pages; cada página: Page, Content, Image
+  let nextId = 3
+  const pageObjs = []
+  for (const jpg of jpegs) {
+    const { width, height } = jpegSize(jpg)
+    const imgId = nextId++, contentId = nextId++, pageId = nextId++
+    pageIds.push(pageId)
+    pageObjs.push({ imgId, contentId, pageId, jpg, width, height })
+  }
+  const bodies = new Map()
+  bodies.set(1, Buffer.from(`<< /Type /Catalog /Pages ${pagesId} 0 R >>`))
+  bodies.set(pagesId, Buffer.from(`<< /Type /Pages /Kids [${pageIds.map(id => `${id} 0 R`).join(' ')}] /Count ${pageIds.length} >>`))
+  for (const { imgId, contentId, pageId, jpg, width, height } of pageObjs) {
+    bodies.set(imgId, Buffer.concat([
+      Buffer.from(`<< /Type /XObject /Subtype /Image /Width ${width} /Height ${height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpg.length} >>
+stream
+`),
+      jpg, Buffer.from('\nendstream')]))
+    const content = `q ${width} 0 0 ${height} 0 0 cm /Im0 Do Q`
+    bodies.set(contentId, Buffer.from(`<< /Length ${content.length} >>
+stream
+${content}
+endstream`))
+    bodies.set(pageId, Buffer.from(`<< /Type /Page /Parent ${pagesId} 0 R /MediaBox [0 0 ${width} ${height}] /Resources << /XObject << /Im0 ${imgId} 0 R >> >> /Contents ${contentId} 0 R >>`))
+  }
+  let out = Buffer.from('%PDF-1.4\n')
+  const offsets = [0]
+  for (let id = 1; id < nextId; id++) {
+    offsets[id] = out.length
+    out = Buffer.concat([out, Buffer.from(`${id} 0 obj
+`), bodies.get(id), Buffer.from('\nendobj\n')])
+  }
+  const xrefAt = out.length
+  let xref = `xref
+0 ${nextId}
+0000000000 65535 f 
+`
+  for (let id = 1; id < nextId; id++) xref += `${String(offsets[id]).padStart(10, '0')} 00000 n 
+`
+  out = Buffer.concat([out, Buffer.from(`${xref}trailer
+<< /Size ${nextId} /Root 1 0 R >>
+startxref
+${xrefAt}
+%%EOF`)])
+  return out
+}
+
+async function chapterPdf(it) {
+  const html = await fetchHtml(it.url, 'storage')
+  const urls = [...new Set([...html.matchAll(/https:\/\/storage\d*\.zonatmo\.org\/chapters\/\d+\/(\d+)\.(?:webp|jpg|png)/g)]
+    .map(m => ({ n: parseInt(m[1], 10), url: m[0] })))]
+    .sort((a, b) => a.n - b.n).slice(0, 150)
+  if (!urls.length) throw new Error('no encontré páginas del capítulo')
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'manga-'))
+  try {
+    const jpegs = []
+    for (const { n, url } of urls) {
+      const impit = await getImpit()
+      let buf = null
+      try { const r = await impit.fetch(url); if (r.ok) buf = Buffer.from(await r.arrayBuffer()) } catch {}
+      if (!buf) { const r = await fetch(url); if (r.ok) buf = Buffer.from(await r.arrayBuffer()) }
+      if (!buf) continue
+      const src = path.join(dir, `${n}.img`), dst = path.join(dir, `${n}.jpg`)
+      fs.writeFileSync(src, buf)
+      await execFileP('ffmpeg', ['-y', '-v', 'error', '-i', src, '-q:v', '3', dst])
+      jpegs.push(fs.readFileSync(dst))
+    }
+    if (!jpegs.length) throw new Error('no pude descargar las páginas')
+    return buildPdf(jpegs)
+  } finally { fs.rmSync(dir, { recursive: true, force: true }) }
+}
+
+async function sendItem(conn, chatId, it) {
+  // Portada + PDF del capítulo; si el PDF falla, queda la tarjeta con enlace.
+  if (it.cover) {
+    try { await conn.sendMessage(chatId, { image: { url: it.cover }, caption: caption(it) }) } catch {}
+  } else {
+    await conn.sendMessage(chatId, { text: caption(it) })
+  }
+  try {
+    const pdf = await chapterPdf(it)
+    const fileName = `${it.title} - Capítulo ${it.chapterText}.pdf`.replace(/[\\/:*?"<>|]/g, '')
+    await conn.sendMessage(chatId, { document: pdf, mimetype: 'application/pdf', fileName, caption: `> 📄 ${fileName}` })
+  } catch (e) {
+    console.error('[Manga PDF]', e.message)
+  }
 }
 
 const sleep = ms => new Promise(r => setTimeout(r, ms))

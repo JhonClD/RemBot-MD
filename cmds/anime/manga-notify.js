@@ -1,4 +1,3 @@
-import axios from 'axios'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -45,11 +44,20 @@ function persist() {
 
 const chatCfg = chatId => loadDb().chats[chatId] || null
 
+let _impit = null
+async function getImpit() {
+  if (_impit) return _impit
+  const { Impit } = await import('impit')
+  _impit = new Impit({ browser: 'chrome' })
+  return _impit
+}
+
 async function fetchLatest() {
-  const { data } = await axios.get(`${BASE}/ultimas-subidas`, {
-    timeout: 20_000,
-    headers: { 'User-Agent': 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36' },
-  })
+  // ZonaTMO devuelve 403 a axios desde IPs de datacenter; impit imita el TLS de Chrome.
+  const impit = await getImpit()
+  const res = await impit.fetch(`${BASE}/ultimas-subidas`)
+  if (!res.ok) throw new Error(`Request failed with status code ${res.status}`)
+  const data = await res.text()
   const $ = cheerio.load(data)
   const items = []
   $('.upload-file-row').each((_, el) => {

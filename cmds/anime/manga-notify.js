@@ -17,7 +17,7 @@ fs.mkdirSync(DATA_DIR, { recursive: true })
 const G = (global._mangaPoller ??= { started: false, timer: null, initTimer: null, running: false, db: null })
 const MODULE_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
 
-const POLL_INTERVAL_MS = 10 * 60 * 1000
+const POLL_INTERVAL_MS = 20 * 60 * 1000
 const MAX_SEEN = 600
 const MAX_SEND_PER_TICK = 5
 const SEND_DELAY_MS = 1_500
@@ -54,10 +54,23 @@ async function getImpit() {
 
 async function fetchLatest() {
   // ZonaTMO devuelve 403 a axios desde IPs de datacenter; impit imita el TLS de Chrome.
-  const impit = await getImpit()
-  const res = await impit.fetch(`${BASE}/ultimas-subidas`)
-  if (!res.ok) throw new Error(`Request failed with status code ${res.status}`)
-  const data = await res.text()
+  // Si la IP igual está bloqueada (smolmachines), cae a Firecrawl.
+  let data = null
+  try {
+    const impit = await getImpit()
+    const res = await impit.fetch(`${BASE}/ultimas-subidas`)
+    if (res.ok) data = await res.text()
+  } catch {}
+  if (!data || !data.includes('view_uploads')) {
+    const r = await fetch('https://api.firecrawl.dev/v2/scrape', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...(process.env.FIRECRAWL_API_KEY ? { Authorization: `Bearer ${process.env.FIRECRAWL_API_KEY}` } : {}) },
+      body: JSON.stringify({ url: `${BASE}/ultimas-subidas`, formats: ['html'] }),
+    })
+    const j = await r.json().catch(() => null)
+    data = j?.data?.html || null
+    if (!data) throw new Error(`ZonaTMO bloqueó la IP y Firecrawl falló (${r.status})`)
+  }
   const $ = cheerio.load(data)
   const items = []
   $('.upload-file-row').each((_, el) => {
@@ -156,7 +169,7 @@ function startPoller() {
   if (G.initTimer) clearTimeout(G.initTimer)
   G.started = true
   G.owner = MODULE_ID
-  console.log('[Manga] Poller activo ✓ (ZonaTMO cada 10 min)')
+  console.log('[Manga] Poller activo ✓ (ZonaTMO cada 20 min)')
   G.initTimer = setTimeout(() => checkAll().catch(e => console.error('[Manga init]', e.message)), 30_000)
   G.timer = setInterval(() => checkAll().catch(e => console.error('[Manga tick]', e.message)), POLL_INTERVAL_MS)
 }

@@ -58,11 +58,14 @@ async function fetchHtml(url, marker) {
   // ZonaTMO devuelve 403 desde IPs de datacenter; impit imita el TLS de Chrome.
   // Si la IP igual está bloqueada (smolmachines), cae a Firecrawl.
   let data = null
-  try {
-    const impit = await getImpit()
-    const res = await impit.fetch(url, { timeout: 20_000 })
-    if (res.ok) data = await res.text()
-  } catch {}
+  console.log('[Manga] leyendo', url)
+  if (!url.includes('zonatmo.org')) {
+    try {
+      const impit = await getImpit()
+      const res = await impit.fetch(url, { timeout: 20_000 })
+      if (res.ok) data = await res.text()
+    } catch {}
+  }
   if (!data || (marker && !data.includes(marker))) {
     const r = await fetch('https://api.firecrawl.dev/v2/scrape', {
       method: 'POST',
@@ -72,6 +75,7 @@ async function fetchHtml(url, marker) {
     })
     const j = await r.json().catch(() => null)
     data = j?.data?.html || null
+    console.log('[Manga] Firecrawl', r.status, data ? data.length : 0)
     if (!data) throw new Error(`ZonaTMO bloqueó la IP y Firecrawl falló (${r.status})`)
   }
   return data
@@ -201,6 +205,7 @@ async function chapterPdf(it) {
   const urls = [...new Set([...html.matchAll(/https:\/\/storage\d*\.zonatmo\.org\/chapters\/\d+\/(\d+)\.(?:webp|jpg|png)/g)]
     .map(m => ({ n: parseInt(m[1], 10), url: m[0] })))]
     .sort((a, b) => a.n - b.n).slice(0, 150)
+  console.log('[Manga] páginas encontradas:', urls.length)
   if (!urls.length) throw new Error('no encontré páginas del capítulo')
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'manga-'))
   try {
@@ -210,10 +215,9 @@ async function chapterPdf(it) {
       while (cursor < urls.length) {
         const idx = cursor++
         const { n, url } = urls[idx]
-        const impit = await getImpit()
         let buf = null
-        try { const r = await impit.fetch(url, { timeout: 30_000 }); if (r.ok) buf = Buffer.from(await r.arrayBuffer()) } catch {}
-        if (!buf) { try { const r = await fetch(url, { signal: AbortSignal.timeout(30_000) }); if (r.ok) buf = Buffer.from(await r.arrayBuffer()) } catch {} }
+        try { const r = await fetch(url, { signal: AbortSignal.timeout(20_000), headers: { 'User-Agent': 'Mozilla/5.0', Referer: 'https://zonatmo.org/' } }); if (r.ok) buf = Buffer.from(await r.arrayBuffer()) } catch {}
+        if (!buf) { try { const impit = await getImpit(); const r = await impit.fetch(url, { timeout: 20_000 }); if (r.ok) buf = Buffer.from(await r.arrayBuffer()) } catch {} }
         if (!buf) continue
         const src = path.join(dir, `${n}.img`), dst = path.join(dir, `${n}.jpg`)
         fs.writeFileSync(src, buf)

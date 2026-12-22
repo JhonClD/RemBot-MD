@@ -204,18 +204,25 @@ async function chapterPdf(it) {
   if (!urls.length) throw new Error('no encontré páginas del capítulo')
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'manga-'))
   try {
-    const jpegs = []
-    for (const { n, url } of urls) {
-      const impit = await getImpit()
-      let buf = null
-      try { const r = await impit.fetch(url); if (r.ok) buf = Buffer.from(await r.arrayBuffer()) } catch {}
-      if (!buf) { const r = await fetch(url); if (r.ok) buf = Buffer.from(await r.arrayBuffer()) }
-      if (!buf) continue
-      const src = path.join(dir, `${n}.img`), dst = path.join(dir, `${n}.jpg`)
-      fs.writeFileSync(src, buf)
-      await execFileP('ffmpeg', ['-y', '-v', 'error', '-i', src, '-q:v', '3', dst])
-      jpegs.push(fs.readFileSync(dst))
+    const slots = new Array(urls.length)
+    let cursor = 0
+    async function worker() {
+      while (cursor < urls.length) {
+        const idx = cursor++
+        const { n, url } = urls[idx]
+        const impit = await getImpit()
+        let buf = null
+        try { const r = await impit.fetch(url, { timeout: 30_000 }); if (r.ok) buf = Buffer.from(await r.arrayBuffer()) } catch {}
+        if (!buf) { try { const r = await fetch(url, { signal: AbortSignal.timeout(30_000) }); if (r.ok) buf = Buffer.from(await r.arrayBuffer()) } catch {} }
+        if (!buf) continue
+        const src = path.join(dir, `${n}.img`), dst = path.join(dir, `${n}.jpg`)
+        fs.writeFileSync(src, buf)
+        await execFileP('ffmpeg', ['-y', '-v', 'error', '-i', src, '-q:v', '3', dst])
+        slots[idx] = fs.readFileSync(dst)
+      }
     }
+    await Promise.all(Array.from({ length: 6 }, worker))
+    const jpegs = slots.filter(Boolean)
     if (!jpegs.length) throw new Error('no pude descargar las páginas')
     return buildPdf(jpegs)
   } finally { fs.rmSync(dir, { recursive: true, force: true }) }

@@ -60,12 +60,13 @@ async function fetchHtml(url, marker) {
   let data = null
   try {
     const impit = await getImpit()
-    const res = await impit.fetch(url)
+    const res = await impit.fetch(url, { timeout: 20_000 })
     if (res.ok) data = await res.text()
   } catch {}
   if (!data || (marker && !data.includes(marker))) {
     const r = await fetch('https://api.firecrawl.dev/v2/scrape', {
       method: 'POST',
+      signal: AbortSignal.timeout(60_000),
       headers: { 'Content-Type': 'application/json', ...(process.env.FIRECRAWL_API_KEY ? { Authorization: `Bearer ${process.env.FIRECRAWL_API_KEY}` } : {}) },
       body: JSON.stringify({ url, formats: ['html'] }),
     })
@@ -372,6 +373,7 @@ let handler = async ({ msg: m, sock: conn, text, usedPrefix, isOwner }) => {
 
   if (sub === 'test' || sub === 'probar') {
     if (!canManage) return m.reply('⛔ Solo administradores.')
+    await m.reply('⏳ Buscando el último capítulo y armando el PDF...')
     try {
       const items = await fetchLatest()
       if (!items.length) return m.reply('❌ ZonaTMO no devolvió capítulos.')

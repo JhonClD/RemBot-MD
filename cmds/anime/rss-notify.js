@@ -1,10 +1,10 @@
 import axios from 'axios'
+import dns from 'node:dns/promises'
 import fs from 'node:fs'
+import net from 'node:net'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { createRequire } from 'node:module'
-const require = createRequire(import.meta.url)
-const cheerio = require('cheerio')
+import * as cheerio from 'cheerio'
 
 // Raíz del bot según la ubicación de este archivo (no según el cwd): el estado no "cambia de
 // carpeta" si el bot se arranca desde otro directorio. RSS_DATA_DIR permite moverlo a un disco
@@ -18,18 +18,65 @@ fs.mkdirSync(RSS_DIR, { recursive: true })
 try { fs.chmodSync(RSS_DIR, 0o700) } catch {}
 
 // cmdsloader reimporta este archivo (?v=mtime) cada vez que cambia (por ejemplo con un git pull).
-// Si cada instancia tuviera su propia BD en memoria, la vieja pisaba en disco lo que la nueva
-// guardaba. Por eso la BD y el poller viven en global: una sola copia para todas las instancias.
-const G = (global._rssPoller ??= { started: false, timer: null, initTimer: null, running: false })
+// Si cada instancia tuviera su propia BD, caché, locks o poller en memoria, la vieja pisaba a la
+// nueva. Por eso todo el estado compartido vive en global.
+const G = (global._rssPoller ??= {
+  started: false,
+  timer: null,
+  initTimer: null,
+  bootTimer: null,
+  running: false,
+  owner: null,
+  latestModuleId: null,
+  lastMetaFlushAt: 0,
+})
+const translateCache = (G.translateCache ??= new Map())
+const translateFailCache = (G.translateFailCache ??= new Map())
+const addLocks = (G.addLocks ??= new Map())
+G.translateChain ??= Promise.resolve()
+
 const MODULE_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+G.latestModuleId = MODULE_ID
+if (G.bootTimer) {
+  clearTimeout(G.bootTimer)
+  G.bootTimer = null
+}
+
+const POLL_INTERVAL_MS    = 10 * 60 * 1000
+const META_FLUSH_MS       = 60 * 60 * 1000 // evita reescribir feeds.json cada 10 min solo por lastCheckAt
+const MAX_FEEDS_PER_CHAT  = 10
+const MAX_SEEN_GUIDS      = 300
+const REQUEST_TIMEOUT     = 20_000
+const MAX_FEED_BYTES      = 5 * 1024 * 1024
+const MAX_IMAGE_BYTES     = 10 * 1024 * 1024
+const MAX_REDIRECTS       = 5
+const MAX_SEND_PER_TICK   = 3           // por revisión y feed; el resto espera en la cola
+const SEND_DELAY_MS       = 1_500
+const TRANSLATE_TIMEOUT   = 6_000
+const TRANSLATE_RETRIES   = 2
+const TRANSLATE_CACHE_MAX = 500
+const TRANSLATE_FAIL_TTL  = 5 * 60 * 1000
+const TRANSLATE_MIN_GAP   = 120
+const VER_LIMIT           = 5
+const MAX_DESC_LEN        = 400
+const MAX_HEADER_LEN      = 40
+const MAX_PENDING         = 60          // noticias en cola por feed
+const MAX_ATTEMPTS        = 5           // intentos por noticia antes de descartarla (el último, sin multimedia)
+const SEND_TIMEOUT_MS     = 180_000     // tope por envío (con AbortSignal real)
+const MAX_ERR_LEN         = 140
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36'
 
 const sleepSync = ms => { try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms) } catch {} }
 const countFeeds = db => Object.values(db || {}).reduce((n, v) => n + (Array.isArray(v) ? v.length : 0), 0)
 
-function readDbFile(file) {
-  const parsed = JSON.parse(fs.readFileSync(file, 'utf8'))
+function parseDbContent(raw) {
+  const parsed = JSON.parse(raw)
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('formato inválido')
   return parsed
+}
+
+function readDbFile(file) {
+  return parseDbContent(fs.readFileSync(file, 'utf8'))
 }
 
 // Un fallo de E/S pasajero (EIO, EMFILE, EBUSY…) no es un archivo corrupto: se reintenta antes de rendirse.
@@ -53,7 +100,7 @@ function quarantine(file) {
 }
 
 function writeAtomic(file, content) {
-  const temp = `${file}.tmp-${process.pid}`
+  const temp = `${file}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 6)}`
   try {
     const fd = fs.openSync(temp, 'w', 0o600)
     try { fs.writeFileSync(fd, content, 'utf8'); fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
@@ -70,13 +117,11 @@ function loadRssDb() {
   try {
     db = readDbFileRetry(RSS_DB_PATH)
   } catch (e) {
-    // Antes: cualquier error de lectura arrancaba vacío y el siguiente guardado borraba todos los feeds.
     const missing = e.code === 'ENOENT'
     try {
       db = readDbFileRetry(RSS_BAK_PATH)
       const moved = missing ? null : quarantine(RSS_DB_PATH)
       console.warn(`[RSS] feeds.json ${missing ? 'no existe' : `ilegible (${e.message})`}; recuperado desde feeds.json.bak (${countFeeds(db)} feed(s))${moved ? `; el dañado quedó en ${path.basename(moved)}` : ''}`)
-      // Restaurar ya el principal con el contenido bueno.
       try { writeAtomic(RSS_DB_PATH, JSON.stringify(db, null, 2)) } catch (we) { console.error('[RSS] no se pudo restaurar feeds.json:', we.message) }
     } catch {
       if (!missing) {
@@ -94,65 +139,252 @@ function loadRssDb() {
 function saveRssDb() {
   if (G.dbBlocked) throw new Error('base RSS corrupta sin respaldo; guardado bloqueado')
   const json = JSON.stringify(loadRssDb(), null, 2)
-  const temp = `${RSS_DB_PATH}.tmp-${process.pid}`
+  // Respaldo = la versión anterior validada, escrito de forma atómica.
   try {
-    const fd = fs.openSync(temp, 'w', 0o600)
-    try { fs.writeFileSync(fd, json, 'utf8'); fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
-    // Respaldo = la versión anterior, pero solo si se puede leer: un archivo dañado nunca
-    // se copia encima del respaldo bueno. Se copia a un temporal y se renombra (atómico).
-    try {
-      readDbFile(RSS_DB_PATH)
-      const bakTemp = `${RSS_BAK_PATH}.tmp-${process.pid}`
-      fs.copyFileSync(RSS_DB_PATH, bakTemp)
-      fs.renameSync(bakTemp, RSS_BAK_PATH)
-    } catch {}
-    fs.renameSync(temp, RSS_DB_PATH)
-  } catch (e) {
-    try { fs.unlinkSync(temp) } catch {}
-    throw e
-  }
+    const prevRaw = fs.readFileSync(RSS_DB_PATH, 'utf8')
+    parseDbContent(prevRaw)
+    writeAtomic(RSS_BAK_PATH, prevRaw)
+  } catch {}
+  writeAtomic(RSS_DB_PATH, json)
+  G.lastMetaFlushAt = Date.now()
 }
 
 function persist() {
   try { saveRssDb(); return true } catch (e) { console.error('[RSS] no se pudo guardar:', e.message); return false }
 }
 
-const POLL_INTERVAL_MS    = 10 * 60 * 1000
-const MAX_FEEDS_PER_CHAT  = 10
-const MAX_SEEN_GUIDS      = 300
-const REQUEST_TIMEOUT     = 20_000
-const MAX_SEND_PER_TICK   = 3           // por revisión y feed; el resto espera en la cola (ya no se descarta)
-const SEND_DELAY_MS       = 1_500
-const TRANSLATE_TIMEOUT   = 8_000
-const TRANSLATE_CACHE_MAX = 500
-const TRANSLATE_MIN_GAP   = 120
-const VER_LIMIT           = 5
-const MAX_DESC_LEN        = 400
-const MAX_HEADER_LEN      = 40
-const MAX_PENDING         = 60          // noticias en cola por feed; lo que sobre se vuelve a detectar en el feed
-const MAX_ATTEMPTS        = 5           // intentos por noticia antes de descartarla (el último, sin multimedia)
-const SEND_TIMEOUT_MS     = 180_000     // tope por envío para que una noticia colgada no frene el poller
-const MAX_ERR_LEN         = 140
+function getDB() {
+  return loadRssDb()
+}
 
-const _translateCache = new Map()
-let _lastTranslateAt = 0
+// Lectura sin mutar la BD (evita crear claves vacías [] por cada chat que usa .rss list).
+function readFeedsOf(chatId) {
+  const db = getDB()
+  return Array.isArray(db[chatId]) ? db[chatId] : []
+}
 
-async function translateText(text, retries = 3) {
+function ensureFeedsOf(chatId) {
+  const db = getDB()
+  if (!Array.isArray(db[chatId])) db[chatId] = []
+  return db[chatId]
+}
+
+function cleanupEmptyChat(chatId) {
+  const db = getDB()
+  if (Array.isArray(db[chatId]) && db[chatId].length === 0) delete db[chatId]
+}
+
+// ── Utilidades de URL y protección SSRF ──────────────────────────────────────
+
+function isHttpUrl(u) {
+  return typeof u === 'string' && /^https?:\/\//i.test(u.trim())
+}
+
+const SENSITIVE_PARAM = /token|key|secret|pass|auth|sig|session|credential/i
+function safeUrl(u = '') {
+  try {
+    const x = new URL(u)
+    if (!x.search && !x.username && !x.password) return String(u)
+    if (x.username) x.username = '***'
+    if (x.password) x.password = '***'
+    for (const k of [...x.searchParams.keys()]) {
+      if (SENSITIVE_PARAM.test(k)) x.searchParams.set(k, '***')
+    }
+    return x.toString()
+  } catch { return String(u) }
+}
+
+const errText = e => String(e?.message || e || 'error')
+  .replace(/\s+/g, ' ')
+  .replace(/https?:\/\/[^\s"'<>]+/gi, u => safeUrl(u))
+  .trim()
+  .slice(0, MAX_ERR_LEN)
+
+function isPrivateIpv4(ip) {
+  const parts = ip.split('.').map(n => parseInt(n, 10))
+  if (parts.length !== 4 || parts.some(n => Number.isNaN(n) || n < 0 || n > 255)) return true
+  const [a, b] = parts
+  if (a === 0 || a === 10 || a === 127) return true
+  if (a === 100 && b >= 64 && b <= 127) return true
+  if (a === 169 && b === 254) return true
+  if (a === 172 && b >= 16 && b <= 31) return true
+  if (a === 192 && (b === 0 || b === 168)) return true
+  if (a === 198 && (b === 18 || b === 19)) return true
+  if (a >= 224) return true
+  return false
+}
+
+function expandIpv6(ip) {
+  let clean = ip.toLowerCase()
+  const v4Match = clean.match(/^(.*:)(\d{1,3}(?:\.\d{1,3}){3})$/)
+  if (v4Match) {
+    const octets = v4Match[2].split('.').map(n => parseInt(n, 10))
+    if (octets.some(n => Number.isNaN(n) || n < 0 || n > 255)) return null
+    const hi = ((octets[0] << 8) | octets[1]).toString(16)
+    const lo = ((octets[2] << 8) | octets[3]).toString(16)
+    clean = `${v4Match[1]}${hi}:${lo}`
+  }
+  const halves = clean.split('::')
+  if (halves.length > 2) return null
+  const left = halves[0] ? halves[0].split(':') : []
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : []
+  const missing = 8 - left.length - right.length
+  if ((halves.length === 1 && missing !== 0) || missing < 0) return null
+  const full = [...left, ...Array(missing).fill('0'), ...right]
+  const groups = full.map(h => parseInt(h, 16))
+  return groups.some(n => Number.isNaN(n) || n < 0 || n > 0xffff) ? null : groups
+}
+
+function isPrivateIp(rawIp) {
+  const ip = String(rawIp || '').replace(/^\[|\]$/g, '').toLowerCase()
+  const family = net.isIP(ip)
+  if (family === 4) return isPrivateIpv4(ip)
+  if (family !== 6) return true
+  const g = expandIpv6(ip)
+  if (!g) return true
+  const tailIpv4 = `${g[6] >> 8}.${g[6] & 0xff}.${g[7] >> 8}.${g[7] & 0xff}`
+  const first5Zero = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0
+  if (first5Zero && g[5] === 0 && g[6] === 0 && (g[7] === 0 || g[7] === 1)) return true // :: y ::1
+  if (first5Zero && (g[5] === 0xffff || g[5] === 0)) return isPrivateIpv4(tailIpv4) // ::ffff:0:0/96 y ::/96
+  if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
+    return isPrivateIpv4(tailIpv4) // NAT64 64:ff9b::/96
+  }
+  if ((g[0] & 0xfe00) === 0xfc00) return true // fc00::/7 (ULA)
+  if ((g[0] & 0xffc0) === 0xfe80) return true // fe80::/10 (link-local)
+  if ((g[0] & 0xff00) === 0xff00) return true // ff00::/8 (multicast)
+  if (g[0] === 0x2001 && g[1] === 0x0db8) return true // 2001:db8::/32 (documentación)
+  return false
+}
+
+const BLOCKED_HOSTS = /(?:^|\.)(?:localhost|local|internal|home\.arpa|test|invalid|example)$|^metadata(?:\.google\.internal)?$/i
+
+async function assertSafeExternalUrl(rawUrl) {
+  let parsed
+  try {
+    parsed = new URL(String(rawUrl || '').trim())
+  } catch {
+    throw new Error('URL inválida')
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('Solo se permiten URLs HTTP/HTTPS')
+  }
+  const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase().replace(/\.$/, '')
+  if (!host || BLOCKED_HOSTS.test(host)) {
+    throw new Error('Host interno o no permitido')
+  }
+  if (net.isIP(host)) {
+    if (isPrivateIp(host)) throw new Error('Dirección IP privada o reservada no permitida')
+    return parsed.href
+  }
+  let records
+  try {
+    records = await dns.lookup(host, { all: true, verbatim: true })
+  } catch {
+    throw new Error(`No se pudo resolver el host ${host}`)
+  }
+  if (!records.length || records.some(r => isPrivateIp(r.address))) {
+    throw new Error('El host resuelve a una dirección privada o no permitida')
+  }
+  return parsed.href
+}
+
+async function safeAxiosGet(url, axiosOptions = {}, { maxRedirects = MAX_REDIRECTS, maxBytes = MAX_FEED_BYTES } = {}) {
+  let current = String(url || '').trim()
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    current = await assertSafeExternalUrl(current)
+    const res = await axios.get(current, {
+      ...axiosOptions,
+      maxRedirects: 0,
+      maxContentLength: maxBytes,
+      maxBodyLength: maxBytes,
+      validateStatus: status => status >= 200 && status < 400,
+    })
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers?.location
+      if (!location) throw new Error(`Redirección HTTP ${res.status} sin cabecera Location`)
+      if (hop === maxRedirects) throw new Error('Demasiadas redirecciones')
+      current = new URL(location, current).href
+      continue
+    }
+    return { res, finalUrl: current }
+  }
+  throw new Error('Demasiadas redirecciones')
+}
+
+// ── Async / tiempo ───────────────────────────────────────────────────────────
+
+function sleep(ms, signal) {
+  if (ms <= 0) return Promise.resolve()
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(signal.reason || new Error('cancelado'))
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(signal.reason || new Error('cancelado'))
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+function withTimeout(fn, ms) {
+  const controller = new AbortController()
+  const timer = setTimeout(() => {
+    controller.abort(new Error('tiempo de espera agotado al enviar'))
+  }, ms)
+  const abortPromise = new Promise((_, reject) => {
+    controller.signal.addEventListener('abort', () => {
+      reject(controller.signal.reason || new Error('tiempo de espera agotado al enviar'))
+    }, { once: true })
+  })
+  return Promise.race([Promise.resolve().then(() => fn(controller.signal)), abortPromise]).finally(() => {
+    clearTimeout(timer)
+  })
+}
+
+function isAbortError(e) {
+  return e?.name === 'AbortError' || e?.name === 'CanceledError' || e?.code === 'ERR_CANCELED'
+}
+
+function scheduleTranslateSlot(signal) {
+  const task = G.translateChain.then(async () => {
+    const gap = Date.now() - (G.lastTranslateAt || 0)
+    if (gap < TRANSLATE_MIN_GAP) await sleep(TRANSLATE_MIN_GAP - gap, signal)
+    G.lastTranslateAt = Date.now()
+  })
+  G.translateChain = task.catch(() => {})
+  return task
+}
+
+function cacheSet(map, key, value, max = TRANSLATE_CACHE_MAX) {
+  if (map.size >= max) map.delete(map.keys().next().value)
+  map.set(key, value)
+}
+
+function looksSpanish(text) {
+  const s = ` ${String(text || '').toLowerCase()} `
+  if (/[¿¡ñ]/.test(s)) return true
+  const hits = (s.match(/\b(?:el|la|los|las|del|de|en|un|una|para|por|con|sobre|tras|este|esta|nuevo|nueva|anuncio|estreno|temporada|episodio|cap[ií]tulo|anime|pel[ií]cula|m[aá]s)\b/g) || []).length
+  return hits >= 2
+}
+
+async function translateText(text, { retries = TRANSLATE_RETRIES, signal } = {}) {
   if (!text) return text
   const input = String(text).trim()
-  if (!input) return text
+  if (!input || input.length <= 2 || !/[a-zA-ZÀ-ÿ]/.test(input)) return text
 
-  const cached = _translateCache.get(input)
+  const cached = translateCache.get(input)
   if (cached) return cached
 
-  for (let i = 0; i <= retries; i++) {
-    try {
-      const gap = Date.now() - _lastTranslateAt
-      if (gap < TRANSLATE_MIN_GAP) {
-        await new Promise(r => setTimeout(r, TRANSLATE_MIN_GAP - gap))
-      }
-      _lastTranslateAt = Date.now()
+  const failUntil = translateFailCache.get(input)
+  if (failUntil && failUntil > Date.now()) return text
 
+  for (let i = 0; i <= retries; i++) {
+    if (signal?.aborted) return text
+    try {
+      await scheduleTranslateSlot(signal)
       const res = await axios.get('https://translate.googleapis.com/translate_a/single', {
         params: {
           client: 'gtx',
@@ -160,14 +392,15 @@ async function translateText(text, retries = 3) {
           tl: 'es',
           hl: 'es',
           dt: 't',
-          q: input
+          q: input,
         },
         timeout: TRANSLATE_TIMEOUT,
+        signal,
         headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+          'User-Agent': UA,
           'Accept': 'application/json,text/plain,*/*',
-          'Accept-Language': 'es-MX,es;q=0.9,en;q=0.8'
-        }
+          'Accept-Language': 'es-MX,es;q=0.9,en;q=0.8',
+        },
       })
 
       const payload = typeof res.data === 'string' ? JSON.parse(res.data) : res.data
@@ -181,49 +414,53 @@ async function translateText(text, retries = 3) {
         }
         translated = translated.trim()
         if (translated) {
-          if (_translateCache.size >= TRANSLATE_CACHE_MAX) {
-            _translateCache.delete(_translateCache.keys().next().value)
-          }
-          _translateCache.set(input, translated)
+          cacheSet(translateCache, input, translated)
+          translateFailCache.delete(input)
           return translated
         }
       }
-    } catch {
-      if (i < retries) await new Promise(r => setTimeout(r, 800 * (i + 1)))
+    } catch (e) {
+      if (isAbortError(e) || signal?.aborted) return text
+      const status = e?.response?.status
+      if (status && status >= 400 && status < 500 && status !== 429) break
+      if (i < retries) {
+        try { await sleep(500 * (i + 1), signal) } catch { return text }
+      }
     }
   }
 
-  // Respaldo para cuando Google Translate limita temporalmente las consultas.
-  try {
-    const fallback = await axios.get('https://api.mymemory.translated.net/get', {
-      // Los feeds que se traducen aquí son principalmente noticias en inglés.
-      params: { q: input, langpair: 'en|es' },
-      timeout: TRANSLATE_TIMEOUT,
-      headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' },
-    })
-    const translated = fallback.data?.responseData?.translatedText?.trim()
-    if (fallback.data?.responseStatus === 200 && translated) {
-      if (_translateCache.size >= TRANSLATE_CACHE_MAX) {
-        _translateCache.delete(_translateCache.keys().next().value)
+  // Respaldo MyMemory solo cuando el texto no parece español y entra en su límite (~500 chars).
+  if (!signal?.aborted && !looksSpanish(input) && input.length <= 480) {
+    try {
+      await scheduleTranslateSlot(signal)
+      const fallback = await axios.get('https://api.mymemory.translated.net/get', {
+        params: { q: input, langpair: 'en|es' },
+        timeout: TRANSLATE_TIMEOUT,
+        signal,
+        headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' },
+      })
+      const translated = fallback.data?.responseData?.translatedText?.trim()
+      if (
+        fallback.data?.responseStatus === 200
+        && translated
+        && !/MYMEMORY WARNING|INVALID LANGUAGE/i.test(translated)
+      ) {
+        cacheSet(translateCache, input, translated)
+        translateFailCache.delete(input)
+        return translated
       }
-      _translateCache.set(input, translated)
-      return translated
+    } catch (error) {
+      if (!isAbortError(error)) {
+        console.warn(`[RSS Traducción] Google y MyMemory no respondieron: ${errText(error)}`)
+      }
     }
-  } catch (error) {
-    console.warn(`[RSS Traducción] Google y MyMemory no respondieron: ${error.message}`)
   }
+
+  cacheSet(translateFailCache, input, Date.now() + TRANSLATE_FAIL_TTL, 200)
   return text
 }
 
-function getDB() {
-  return loadRssDb()
-}
-
-function feedsOf(chatId) {
-  const db = getDB()
-  if (!Array.isArray(db[chatId])) db[chatId] = []
-  return db[chatId]
-}
+// ── Permisos ─────────────────────────────────────────────────────────────────
 
 async function canManageGroup(sock, m, isOwner) {
   if (isOwner) return true
@@ -236,59 +473,107 @@ async function canManageGroup(sock, m, isOwner) {
   return participant?.admin === 'admin' || participant?.admin === 'superadmin'
 }
 
-function isHttpUrl(u) {
-  return typeof u === 'string' && /^https?:\/\//i.test(u)
+// ── Parsing XML / HTML / Media ───────────────────────────────────────────────
+
+const HTML_ENTITIES = {
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  nbsp: ' ',
 }
 
-function decodeXmlEntities(value = '') {
-  return String(value)
-    .replace(/&amp;/gi, '&')
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;|&apos;/gi, "'")
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .trim()
+function decodeEntities(value = '') {
+  return String(value).replace(/&(#x[\da-f]+|#\d+|amp|lt|gt|quot|apos|nbsp);/gi, (match, ent) => {
+    const lower = ent.toLowerCase()
+    if (lower in HTML_ENTITIES) return HTML_ENTITIES[lower]
+    if (lower.startsWith('#')) {
+      const code = lower.startsWith('#x') ? parseInt(lower.slice(2), 16) : parseInt(lower.slice(1), 10)
+      if (Number.isInteger(code) && code >= 32 && code <= 0x10FFFF && (code < 0xD800 || code > 0xDFFF)) {
+        return String.fromCodePoint(code)
+      }
+      return ''
+    }
+    return match
+  })
+}
+
+// Una sola pasada: protege CDATA escapándolo como texto XML válido (conservando las
+// etiquetas internas como texto para extraer imágenes y descripciones sin romper xmlMode)
+// y sanea "&" sueltas y "&nbsp;" únicamente fuera de CDATA.
+function prepareXml(raw) {
+  return String(raw || '')
+    .replace(/^\uFEFF/, '')
+    .replace(
+      /<!\[CDATA\[([\s\S]*?)\]\]>|&nbsp;|&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[\da-f]+);)/gi,
+      (match, cdata) => {
+        if (cdata !== undefined) {
+          return cdata
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+        }
+        return match.toLowerCase() === '&nbsp;' ? '&#160;' : '&amp;'
+      }
+    )
+}
+
+function parseSrcsetUrls(srcset = '') {
+  const urls = []
+  const re = /(?:^|,\s*)(\S+)(?:\s+\d+(?:\.\d+)?[wx])?(?=\s*(?:,|$))/g
+  for (const m of String(srcset).matchAll(re)) {
+    if (m[1]) urls.push(m[1])
+  }
+  return urls
 }
 
 function extractHtmlImageUrls(html = '') {
+  if (!html) return []
   const urls = []
   const add = value => {
-    const url = decodeXmlEntities(value)
+    const url = decodeEntities(value).trim()
     if (url && !urls.includes(url)) urls.push(url)
   }
-  for (const match of String(html).matchAll(/<img\b[^>]*>/gi)) {
-    const tag = match[0]
-    for (const attr of ['src', 'data-src', 'data-original', 'data-lazy-src', 'data-image']) {
-      const found = tag.match(new RegExp(`\\b${attr}\\s*=\\s*["']([^"']+)`, 'i'))
-      if (found) add(found[1])
+  try {
+    const $frag = cheerio.load(String(html), null, false)
+    $frag('img').each((_, el) => {
+      for (const attr of ['src', 'data-src', 'data-original', 'data-lazy-src', 'data-image']) {
+        const val = $frag(el).attr(attr)
+        if (val) add(val)
+      }
+      const srcset = $frag(el).attr('srcset') || $frag(el).attr('data-srcset')
+      if (srcset) {
+        for (const u of parseSrcsetUrls(srcset)) add(u)
+      }
+    })
+  } catch {
+    for (const m of String(html).matchAll(/<img\b[^>]*\bsrc\s*=\s*["']([^"']+)["']/gi)) {
+      add(m[1])
     }
-    const srcset = tag.match(/\bsrcset\s*=\s*["']([^"']+)/i)
-    if (srcset) add(srcset[1].split(',')[0].trim().split(/\s+/)[0])
   }
   return urls
+}
+
+function cleanTitle(raw) {
+  if (!raw) return ''
+  const s = String(raw)
+    .replace(/<\/?(?:b|i|em|strong|span|a|p|br|div|font|h\d|img|small|sup|sub|u|s|code)\b[^>]*>/gi, ' ')
+  return decodeEntities(s).replace(/\s+/g, ' ').trim()
 }
 
 function cleanDesc(raw) {
   if (!raw) return ''
   let s = String(raw)
-  s = s.replace(/<script[\s\S]*?<\/script>/gi, ' ')
-       .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-       .replace(/<[^>]+>/g, ' ')
-       .replace(/&nbsp;/gi, ' ')
-       .replace(/&amp;/gi, '&')
-       .replace(/&lt;/gi, '<')
-       .replace(/&gt;/gi, '>')
-       .replace(/&quot;/gi, '"')
-       .replace(/&#39;|&#x27;/gi, "'")
-       .replace(/&#(\d+);/g, (_, n) => {
-         const c = parseInt(n, 10)
-         return c >= 32 && c <= 0xFFFF ? String.fromCharCode(c) : ''
-       })
-       .replace(/&#x([\da-f]+);/gi, (_, n) => {
-         const c = parseInt(n, 16)
-         return c >= 32 && c <= 0xFFFF ? String.fromCharCode(c) : ''
-       })
-  return s.replace(/\s+/g, ' ').trim()
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<(?:br|\/p|\/div|\/li|\/h\d|\/tr)\b[^>]*>/gi, ' ')
+  try {
+    s = cheerio.load(s, null, false).text()
+  } catch {
+    s = decodeEntities(s.replace(/<[^>]+>/g, ' '))
+  }
+  return s.replace(/[\u00a0\s]+/g, ' ').trim()
 }
 
 function trimDesc(s, max = MAX_DESC_LEN) {
@@ -308,19 +593,19 @@ function stripTitlePrefix(desc, title) {
   return desc
 }
 
-const errText = e => String(e?.message || e || 'error').replace(/\s+/g, ' ').trim().slice(0, MAX_ERR_LEN)
+function localName(tagName = '') {
+  const parts = String(tagName).split(':')
+  return parts[parts.length - 1].toLowerCase()
+}
 
-// Para logs y para `.rss list`: oculta el valor de parámetros que parecen claves (feeds privados con token/passkey).
-const SENSITIVE_PARAM = /token|key|secret|pass|auth|sig|session|credential/i
-function safeUrl(u = '') {
-  try {
-    const x = new URL(u)
-    if (!x.search && !x.username && !x.password) return String(u)
-    if (x.username) x.username = '***'
-    if (x.password) x.password = '***'
-    for (const k of [...x.searchParams.keys()]) if (SENSITIVE_PARAM.test(k)) x.searchParams.set(k, '***')
-    return x.toString()
-  } catch { return String(u) }
+function isTrackingImage(url) {
+  return /feedburner\.com\/~|(?:^|[/?&._-])(?:1x1|pixel|spacer|blank)\.(?:gif|png)(?:[?#]|$)/i.test(url)
+}
+
+function sanitizeWaInline(text, stripChars) {
+  let out = String(text || '').replace(/[\r\n]+/g, ' ')
+  if (stripChars) out = out.replace(stripChars, ' ')
+  return out.replace(/\s+/g, ' ').trim()
 }
 
 // Identidad estable de una noticia: su link sin lo que cambia entre lecturas
@@ -347,143 +632,173 @@ function finalizeItems(raw) {
   const out = []
   for (const { rawGuid, ...it } of raw) {
     const k = linkKey(it.link)
-    // Si varios ítems del mismo feed comparten link (todos apuntan a la portada), el link no los
-    // distingue: en ese caso se usa el guid, que es lo que se usaba antes.
     const unique = !!k && count.get(k) === 1
     const guid = unique ? k : (rawGuid || (k ? `${k}#${it.title}` : ''))
     if (!guid) continue
-    // Identidades anteriores (guid del feed y link tal cual) para reconocer lo ya visto
-    // y no reenviar el historial la primera vez tras el cambio.
     const aliases = [...new Set([rawGuid, unique ? it.link : ''].filter(a => a && a !== guid))]
     out.push({ ...it, guid, aliases })
   }
   return out
 }
 
-async function fetchFeed(url) {
-  const { data } = await axios.get(url, {
+const VIDEO_EXT_RE = /\.(?:mp4|webm|mov)(?:[?#]|$)/i
+const IMAGE_EXT_RE = /\.(?:jpe?g|png|gif|webp|avif)(?:[?#]|$)/i
+const NON_MEDIA_EXT_RE = /\.(?:mp3|m4a|ogg|wav|flac|aac|pdf|zip|rar|7z|epub)(?:[?#]|$)/i
+
+async function fetchFeed(url, { signal } = {}) {
+  const { res, finalUrl } = await safeAxiosGet(url, {
     timeout: REQUEST_TIMEOUT,
+    responseType: 'text',
+    transformResponse: [data => data],
+    signal,
     headers: {
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+      'User-Agent': UA,
       'Accept': 'application/rss+xml,application/atom+xml,application/xml,text/xml,*/*',
       'Cache-Control': 'no-cache',
-    }
-  })
+    },
+  }, { maxBytes: MAX_FEED_BYTES })
 
-  const nsMap = {}
-  for (const [, prefix, uri] of data.matchAll(/xmlns:(\w+)=["']([^"']+)["']/g)) {
-    nsMap[uri] = prefix
+  const rawData = Buffer.isBuffer(res.data) ? res.data.toString('utf8') : res.data
+  if (typeof rawData !== 'string') {
+    throw new Error('La respuesta del feed no es texto XML válido')
   }
-  const mediaPrefix   = nsMap['http://search.yahoo.com/mrss/']            || 'media'
-  const contentPrefix = nsMap['http://purl.org/rss/1.0/modules/content/'] || 'content'
-  const dcPrefix      = nsMap['http://purl.org/dc/elements/1.1/']         || 'dc'
 
-  const xml = data
-    .replace(/&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[\da-f]+);)/gi, '&amp;')
-    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, (_, c) => c.trim())
-
+  const xml = prepareXml(rawData)
   const $ = cheerio.load(xml, { xmlMode: true })
-  const txt = el => $(el).text().replace(/<[^>]+>/g, '').trim()
 
-  const channelTitle = txt($('channel > title').first()) ||
-                       txt($('feed > title').first())    || ''
+  // Conserva HTML interno tanto si venía en CDATA/escapado (.text()) como si venía inline (.html()).
+  const rawContentOf = node => {
+    if (!node || !node.length) return ''
+    return node.children().length > 0 ? (node.html() || '') : node.text()
+  }
+
+  const findByLocal = (el, name) => {
+    const target = name.toLowerCase()
+    const matches = []
+    $(el).children().each((_, child) => {
+      if (localName(child.tagName) === target) matches.push(child)
+    })
+    return matches
+  }
+
+  const channelTitle = cleanTitle(
+    $('channel > title').first().text() || $('feed > title').first().text() || ''
+  )
 
   const extractLink = el => {
-    const byText = $(el).find('link').first().text().trim()
-    if (isHttpUrl(byText)) return byText
-    const byHref = $(el).find('link[rel="alternate"]').attr('href') ||
-                   $(el).find('link').first().attr('href')
-    if (isHttpUrl(byHref)) return byHref
-    const m = $.html(el).match(/<link[^>]*?>([^<]+)<\/link>/)
-    return (m && isHttpUrl(m[1].trim())) ? m[1].trim() : ''
+    const links = findByLocal(el, 'link')
+    for (const ln of links) {
+      const text = $(ln).text().trim()
+      if (isHttpUrl(text)) return text
+    }
+    for (const ln of links) {
+      const rel = ($(ln).attr('rel') || '').toLowerCase()
+      const href = ($(ln).attr('href') || '').trim()
+      if (rel === 'alternate' && isHttpUrl(href)) return href
+    }
+    for (const ln of links) {
+      const rel = ($(ln).attr('rel') || '').toLowerCase()
+      const href = ($(ln).attr('href') || '').trim()
+      if (rel !== 'enclosure' && rel !== 'self' && isHttpUrl(href)) return href
+    }
+    return ''
   }
 
-  const extractMedia = (el, desc = '') => {
-    const raw = $.html(el)
+  const extractMedia = (el, htmlSources = []) => {
     const images = []
     const videos = []
-    const add = (list, value) => {
-      const rawUrl = decodeXmlEntities(value)
-      if (!rawUrl) return
-      let resolved = rawUrl
-      try { resolved = new URL(rawUrl, url).href } catch {}
-      if (resolved && !list.includes(resolved)) list.push(resolved)
+    const add = (list, value, { allowTracking = false } = {}) => {
+      const cleaned = decodeEntities(value).trim()
+      if (!cleaned) return
+      let resolved = cleaned
+      try { resolved = new URL(cleaned, finalUrl || url).href } catch {}
+      if (!isHttpUrl(resolved)) return
+      if (!allowTracking && isTrackingImage(resolved)) return
+      if (!list.includes(resolved)) list.push(resolved)
     }
-    const tags = [...raw.matchAll(/<(?:[\w-]+:)?(?:enclosure|content|thumbnail|image|img)\b[^>]*>/gi)]
-    for (const match of tags) {
-      const tag = match[0]
-      const url = tag.match(/\burl\s*=\s*["']([^"']+)/i)?.[1]
-        || tag.match(/\bsrc\s*=\s*["']([^"']+)/i)?.[1]
-        || tag.match(/\bhref\s*=\s*["']([^"']+)/i)?.[1]
-      if (!url) continue
-      const type = (tag.match(/\btype\s*=\s*["']([^"']+)/i)?.[1] || '').toLowerCase()
-      const medium = (tag.match(/\bmedium\s*=\s*["']([^"']+)/i)?.[1] || '').toLowerCase()
-      const isVideo = type.startsWith('video/') || medium === 'video' || /\.(?:mp4|webm|mov)(?:[?#]|$)/i.test(url)
-      const isImage = type.startsWith('image/') || medium === 'image' || /\.(?:jpe?g|png|gif|webp|avif)(?:[?#]|$)/i.test(url)
-      if (isVideo) add(videos, url)
-      else if (isImage || /enclosure|thumbnail|image/i.test(tag)) add(images, url)
+
+    $(el).find('*').each((_, node) => {
+      const name = localName(node.tagName)
+      const isAtomEnclosure = name === 'link' && ($(node).attr('rel') || '').toLowerCase() === 'enclosure'
+      if (!['enclosure', 'content', 'thumbnail', 'image', 'img'].includes(name) && !isAtomEnclosure) return
+
+      const mediaUrl = $(node).attr('url') || $(node).attr('src') || $(node).attr('href') || ''
+      if (!mediaUrl) return
+
+      const type = ($(node).attr('type') || '').toLowerCase()
+      const medium = ($(node).attr('medium') || '').toLowerCase()
+      const isNonMedia = type.startsWith('audio/') || type.startsWith('application/') || NON_MEDIA_EXT_RE.test(mediaUrl)
+      if (isNonMedia) return
+
+      const isVideo = type.startsWith('video/') || medium === 'video' || VIDEO_EXT_RE.test(mediaUrl)
+      const isImage = type.startsWith('image/') || medium === 'image' || IMAGE_EXT_RE.test(mediaUrl)
+        || name === 'thumbnail' || name === 'image'
+
+      if (isVideo) add(videos, mediaUrl, { allowTracking: true })
+      else if (isImage) add(images, mediaUrl)
+    })
+
+    for (const srcHtml of htmlSources) {
+      for (const imgUrl of extractHtmlImageUrls(srcHtml)) add(images, imgUrl)
     }
-    if (!videos.length) {
-      const m = raw.match(new RegExp(`<${mediaPrefix}:content[^>]+medium=["']video["'][^>]+url=["']([^"']+)["']`, 'i'))
-             || raw.match(new RegExp(`<${mediaPrefix}:content[^>]+url=["']([^"']+\\.(?:mp4|webm|mov))[^"']*["']`, 'i'))
-      if (m) add(videos, m[1])
-    }
-    const encoded = raw.match(new RegExp(`<${contentPrefix}:encoded[^>]*>([\\s\\S]*?)<\\/${contentPrefix}:encoded>`, 'i'))?.[1] || ''
-    for (const url of [...extractHtmlImageUrls(encoded), ...extractHtmlImageUrls(desc)]) add(images, url)
-    const imageHref = raw.match(/<(?:itunes:)?image\b[^>]+href=["']([^"']+)/i)?.[1]
-    if (imageHref) add(images, imageHref)
-    const video = videos.find(isHttpUrl) || null
-    const validImages = images.filter(isHttpUrl)
-    return { img: validImages[0] || null, images: validImages, video }
+
+    return { img: images[0] || null, images, video: videos[0] || null }
   }
 
-  const extractDesc = (el, primaryText) => {
-    const desc1 = cleanDesc(primaryText)
-    const raw = $.html(el)
-    const m = raw.match(new RegExp(`<${contentPrefix}:encoded[^>]*>([\\s\\S]*?)<\\/${contentPrefix}:encoded>`, 'i'))
-    const desc2 = m ? cleanDesc(m[1]) : ''
+  const extractDate = el => {
+    const pubDate = findByLocal(el, 'pubDate')[0]
+    if (pubDate) {
+      const t = $(pubDate).text().trim()
+      if (t) return t
+    }
+    const dcDate = findByLocal(el, 'date')[0]
+    if (dcDate) {
+      const t = $(dcDate).text().trim()
+      if (t) return t
+    }
+    return ''
+  }
+
+  const pickDesc = (primaryRaw, encodedRaw) => {
+    const desc1 = cleanDesc(primaryRaw)
+    const desc2 = cleanDesc(encodedRaw)
     if (desc1.length >= 40) return desc1
     if (desc2.length >= 40) return desc2
     return desc1 || desc2
   }
 
-  const extractDate = el => {
-    const raw     = $.html(el)
-    const pubDate = txt($(el).find('pubDate').first())
-    if (pubDate) return pubDate
-    const m = raw.match(new RegExp(`<${dcPrefix}:date[^>]*>([^<]+)<\\/${dcPrefix}:date>`, 'i'))
-    return m ? m[1].trim() : ''
-  }
-
   const raw = []
 
   $('item').each((_, el) => {
-    const title   = txt($(el).find('title').first())
-    const link    = extractLink(el)
-    const rawGuid = txt($(el).find('guid').first())
+    const title = cleanTitle($(findByLocal(el, 'title')[0]).text())
+    const link = extractLink(el)
+    const rawGuid = $(findByLocal(el, 'guid')[0]).text().trim()
     const pubDate = extractDate(el)
-    const descTxt = txt($(el).find('description').first())
-    const desc    = extractDesc(el, descTxt)
-    const { img, images, video } = extractMedia(el, descTxt)
+    const descRaw = rawContentOf($(findByLocal(el, 'description')[0]))
+    const encodedRaw = rawContentOf($(findByLocal(el, 'encoded')[0]))
+    const desc = pickDesc(descRaw, encodedRaw)
+    const { img, images, video } = extractMedia(el, [encodedRaw, descRaw])
     if (title && (link || rawGuid)) raw.push({ title, link, rawGuid, pubDate, img, images, video, desc })
   })
 
   if (!raw.length) {
     $('entry').each((_, el) => {
-      const title   = txt($(el).find('title').first())
-      const link    = $(el).find('link[rel="alternate"]').attr('href') ||
-                      $(el).find('link').first().attr('href') || extractLink(el)
-      const rawGuid = txt($(el).find('id').first())
-      const pubDate = txt($(el).find('published').first()) || txt($(el).find('updated').first())
-      const content = txt($(el).find('content').first()) || txt($(el).find('summary').first())
-      const desc    = extractDesc(el, content)
-      const { img, images, video } = extractMedia(el, content)
+      const title = cleanTitle($(findByLocal(el, 'title')[0]).text())
+      const link = extractLink(el)
+      const rawGuid = $(findByLocal(el, 'id')[0]).text().trim()
+      const pubDate = $(findByLocal(el, 'published')[0]).text().trim() || $(findByLocal(el, 'updated')[0]).text().trim()
+      const contentRaw = rawContentOf($(findByLocal(el, 'content')[0]))
+      const summaryRaw = rawContentOf($(findByLocal(el, 'summary')[0]))
+      const desc = pickDesc(contentRaw, summaryRaw)
+      const { img, images, video } = extractMedia(el, [contentRaw, summaryRaw])
       if (title && (link || rawGuid)) raw.push({ title, link, rawGuid, pubDate, img, images, video, desc })
     })
   }
 
   return { items: finalizeItems(raw), channelTitle }
 }
+
+// ── Formato y envío ──────────────────────────────────────────────────────────
 
 function formatDate(pubDate) {
   if (!pubDate) return ''
@@ -503,12 +818,13 @@ function capitalize(s = '') {
 function buildMessage(feed, item, translatedLabel, translatedTitle, translatedDesc, index = 0, total = 0) {
   const dateStr = formatDate(item.pubDate)
   const counter = total > 0 ? ` | ${index}/${total}` : ''
-  const header  = (translatedLabel || feed.label || 'RSS').toUpperCase().slice(0, MAX_HEADER_LEN)
+  const header = sanitizeWaInline(translatedLabel || feed.label || 'RSS', /\*/g).toUpperCase().slice(0, MAX_HEADER_LEN) || 'RSS'
+  const safeTitle = sanitizeWaInline(translatedTitle || item.title || '', /[_*~]/g)
 
   const lines = [
     `*[ 📰 ${header}${counter} ]*`,
     ``,
-    ` _📍${translatedTitle}_`,
+    ` _📍${safeTitle}_`,
     ``,
     `• *Fecha:* \`${dateStr || '—'}\``,
   ]
@@ -535,81 +851,93 @@ function isConnError(e) {
   return /connection (closed|lost|terminated)|timed out|not open|stream errored|socket closed/i.test(String(e?.message || ''))
 }
 
-async function sendItem(conn, chatId, feed, item, index = 0, total = 0) {
-  const translatedLabel = await translateText(feed.label || 'RSS')
-  const translatedTitle = await translateText(item.title)
+function videoMimeFromUrl(url = '') {
+  const clean = String(url).split(/[?#]/)[0].toLowerCase()
+  if (clean.endsWith('.webm')) return 'video/webm'
+  if (clean.endsWith('.mov')) return 'video/quicktime'
+  return 'video/mp4'
+}
 
+function isSockOpen(conn) {
+  const ws = conn?.ws
+  if (!ws) return true
+  if (typeof ws.isOpen === 'boolean') return ws.isOpen
+  if (typeof ws.readyState === 'number') return ws.readyState === 1
+  return true
+}
+
+async function sendItem(conn, chatId, feed, item, index = 0, total = 0, signal = undefined) {
   let descClean = cleanDesc(item.desc || '')
   descClean = stripTitlePrefix(descClean, item.title)
   descClean = trimDesc(descClean)
-  const translatedDesc = descClean ? await translateText(descClean) : ''
+
+  const [translatedLabel, translatedTitle, translatedDesc] = await Promise.all([
+    translateText(feed.label || 'RSS', { signal }),
+    translateText(item.title, { signal }),
+    descClean ? translateText(descClean, { signal }) : Promise.resolve(''),
+  ])
+
+  if (signal?.aborted) throw signal.reason || new Error('tiempo de espera agotado al enviar')
+  if (!isSockOpen(conn)) throw new Error('WhatsApp connection closed')
 
   const text = buildMessage(feed, item, translatedLabel, translatedTitle, translatedDesc, index, total)
-
-  const sendText = () => conn.sendMessage(chatId, { text })
+  const sendText = () => {
+    if (signal?.aborted) throw signal.reason || new Error('tiempo de espera agotado al enviar')
+    return conn.sendMessage(chatId, { text })
+  }
 
   const sendMedia = async () => {
     if (item.video) {
-      await conn.sendMessage(chatId, { video: { url: item.video }, caption: text, mimetype: 'video/mp4' })
+      await assertSafeExternalUrl(item.video)
+      if (signal?.aborted) throw signal.reason || new Error('tiempo de espera agotado al enviar')
+      await conn.sendMessage(chatId, {
+        video: { url: item.video },
+        caption: text,
+        mimetype: videoMimeFromUrl(item.video),
+      })
       return
     }
     const candidates = [...new Set([...(item.images || []), item.img].filter(isHttpUrl))]
-    let imageBuffer = null
-    let imageUrl = item.img
     for (const candidate of candidates) {
+      if (signal?.aborted) throw signal.reason || new Error('tiempo de espera agotado al enviar')
       try {
-        const imageResponse = await axios.get(candidate, {
+        const { res: imageResponse } = await safeAxiosGet(candidate, {
           responseType: 'arraybuffer',
           timeout: REQUEST_TIMEOUT,
-          maxRedirects: 5,
-          headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8' },
-          validateStatus: status => status >= 200 && status < 400,
-        })
+          signal,
+          headers: {
+            'User-Agent': UA,
+            Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+          },
+        }, { maxBytes: MAX_IMAGE_BYTES })
         const contentType = String(imageResponse.headers['content-type'] || '').toLowerCase()
-        if (contentType && !contentType.startsWith('image/')) throw new Error(`content-type ${contentType}`)
+        if (contentType && (!contentType.startsWith('image/') || contentType.includes('svg'))) {
+          throw new Error(`content-type ${contentType}`)
+        }
         const buffer = Buffer.from(imageResponse.data)
         if (!buffer.length) throw new Error('respuesta vacía')
-        imageBuffer = buffer
-        imageUrl = candidate
-        break
+        if (signal?.aborted) throw signal.reason || new Error('tiempo de espera agotado al enviar')
+        await conn.sendMessage(chatId, { image: buffer, caption: text })
+        return
       } catch (error) {
-        console.warn(`[RSS Imagen] no se pudo descargar ${safeUrl(candidate)}: ${error.message}`)
+        if (isAbortError(error) || signal?.aborted) throw error
+        console.warn(`[RSS Imagen] no se pudo descargar ${safeUrl(candidate)}: ${errText(error)}`)
       }
     }
-
-    if (imageBuffer) {
-      await conn.sendMessage(chatId, { image: imageBuffer, caption: text })
-    } else {
-      await conn.sendMessage(chatId, { image: { url: imageUrl }, caption: text })
-    }
+    throw new Error('No se pudo descargar ninguna imagen válida')
   }
 
   if (!item.video && !item.img) return sendText()
   try {
     await sendMedia()
   } catch (e) {
-    if (isConnError(e)) throw e
-    // La multimedia falló (enlace caído, archivo muy grande…): mejor la noticia sin imagen que perderla.
+    if (isAbortError(e) || signal?.aborted || isConnError(e)) throw e
     console.warn(`[RSS] multimedia falló (${errText(e)}); se envía solo el texto`)
     await sendText()
   }
 }
 
-const sleep = ms => new Promise(r => setTimeout(r, ms))
-
-function withTimeout(promise, ms) {
-  let t
-  const timeout = new Promise((_, rej) => { t = setTimeout(() => rej(new Error('tiempo de espera agotado al enviar')), ms) })
-  return Promise.race([promise, timeout]).finally(() => clearTimeout(t))
-}
-
-function isSockOpen(conn) {
-  const ws = conn?.ws
-  if (!ws) return true // no se puede saber: asumir abierto
-  if (typeof ws.isOpen === 'boolean') return ws.isOpen
-  if (typeof ws.readyState === 'number') return ws.readyState === 1
-  return true
-}
+// ── Cola y entrega ───────────────────────────────────────────────────────────
 
 function ago(ts) {
   if (!ts) return ''
@@ -624,8 +952,6 @@ function markSeen(feed, ids) {
   feed.seenGuids = [...new Set([...ids, ...(Array.isArray(feed.seenGuids) ? feed.seenGuids : [])])].slice(0, MAX_SEEN_GUIDS)
 }
 
-// Lo que se guarda en la cola: solo lo necesario para enviar (la descripción completa de
-// decenas de noticias inflaba feeds.json, que se reescribe en cada envío).
 function slimItem(it) {
   return {
     title: String(it.title || '').slice(0, 300),
@@ -654,29 +980,28 @@ function loadPending(feed) {
   return out
 }
 
-// De la más vieja a la más nueva, para que lleguen en orden cronológico aunque haya cola.
 function oldestFirst(list) {
   const t = list.map(i => Date.parse(i.pubDate))
   if (t.every(Number.isFinite)) return list.map((i, n) => [i, t[n]]).sort((a, b) => a[1] - b[1]).map(x => x[0])
   return [...list].reverse()
 }
 
-// Procesa un feed de un chat. items = null si no se pudo leer el feed: igual se vacía la cola
-// de pendientes, que ya está guardada y no depende de que el feed responda.
-// Devuelve 'down' si WhatsApp se desconectó (se corta la revisión), 'ok' en otro caso.
 async function deliverFeed(conn, chatId, feed, items, fetchError) {
   feed.lastCheckAt = Date.now()
   let tickError = fetchError || ''
-  let errKind = fetchError ? 'read' : ''   // read | send | drop: decide cuándo se limpia el error
+  let errKind = fetchError ? 'read' : ''
   let sentCount = 0
   let down = false
+  let changed = false
 
   if (items && !(Array.isArray(feed.seenGuids) && feed.seenGuids.length)) {
-    // Primera vez (o estado perdido): sembrar sin enviar el historial.
     markSeen(feed, items.map(i => i.guid))
     feed.pendingItems = []
-    if (!tickError && feed.lastErrorKind !== 'drop') { feed.lastError = ''; feed.lastErrorAt = 0; feed.lastErrorKind = '' }
-    return 'ok'
+    if (!tickError && feed.lastErrorKind !== 'drop') {
+      if (feed.lastError) changed = true
+      feed.lastError = ''; feed.lastErrorAt = 0; feed.lastErrorKind = ''
+    }
+    return { status: 'ok', changed: true, sent: 0, pending: 0, error: tickError }
   }
 
   const seen = new Set(feed.seenGuids || [])
@@ -687,38 +1012,45 @@ async function deliverFeed(conn, chatId, feed, items, fetchError) {
   if (items) {
     fresh = items.filter(i => {
       if (seen.has(i.guid) || pendingIds.has(i.guid)) return false
-      // Ya visto bajo su identidad anterior (guid/link viejo): se registra con la nueva y no se reenvía.
       if (i.aliases.some(a => seen.has(a))) { migrated.push(i.guid); return false }
       return true
     })
     if (migrated.length) markSeen(feed, migrated)
   }
 
-  // Cola = pendientes de antes + novedades. Se guarda ANTES de enviar: si el bot se cae o la
-  // noticia sale del feed mientras espera turno, sigue en la cola y no se pierde.
+  const prevPendingLen = Array.isArray(feed.pendingItems) ? feed.pendingItems.length : 0
   const queue = [...pending, ...oldestFirst(fresh)].slice(0, MAX_PENDING)
   feed.pendingItems = queue.map(slimItem)
-  if (fresh.length || migrated.length) persist()
+  if (fresh.length || migrated.length || feed.pendingItems.length !== prevPendingLen) {
+    changed = true
+    persist()
+  }
 
   const batch = feed.pendingItems.filter(p => !p.nextRetryAt || p.nextRetryAt <= Date.now()).slice(0, MAX_SEND_PER_TICK)
   for (let k = 0; k < batch.length; k++) {
-    if (!getDB()[chatId]?.includes(feed)) break // el feed se borró durante la revisión
-    if (!isSockOpen(conn)) { down = true; tickError = 'WhatsApp desconectado; se reintenta en la siguiente revisión'; errKind = 'send'; break }
+    if (!getDB()[chatId]?.includes(feed)) break
+    if (!isSockOpen(conn)) {
+      down = true
+      tickError = 'WhatsApp desconectado; se reintenta en la siguiente revisión'
+      errKind = 'send'
+      break
+    }
     const it = batch[k]
-    // Último intento: sin multimedia, para no perder la noticia por una imagen o video imposible.
     const toSend = it.attempts >= MAX_ATTEMPTS - 1 ? { ...it, img: null, images: [], video: null } : it
     try {
-      await withTimeout(sendItem(conn, chatId, feed, toSend, k + 1, batch.length), SEND_TIMEOUT_MS)
-      // Solo lo enviado bien pasa a "visto", y se guarda al instante: un reinicio no lo repite.
+      await withTimeout(
+        signal => sendItem(conn, chatId, feed, toSend, k + 1, batch.length, signal),
+        SEND_TIMEOUT_MS
+      )
       feed.pendingItems = feed.pendingItems.filter(p => p !== it)
       markSeen(feed, [it.guid])
       sentCount++
+      changed = true
       persist()
       await sleep(SEND_DELAY_MS)
     } catch (e) {
-      console.error(`[RSS Send] ${chatId}:`, e.message)
+      console.error(`[RSS Send] ${chatId}:`, errText(e))
       if (isConnError(e)) {
-        // Problema de conexión, no de la noticia: no gasta intentos; queda en cola.
         down = true
         tickError = `Envío interrumpido: ${errText(e)}`
         errKind = 'send'
@@ -730,57 +1062,72 @@ async function deliverFeed(conn, chatId, feed, items, fetchError) {
       tickError = `Envío falló: ${it.lastError}`
       errKind = 'send'
       if (it.attempts >= MAX_ATTEMPTS) {
-        // Sin tope, una noticia imposible de enviar bloquearía la cola para siempre.
         feed.pendingItems = feed.pendingItems.filter(p => p !== it)
         markSeen(feed, [it.guid])
         tickError = `Descartada tras ${MAX_ATTEMPTS} intentos: «${it.title.slice(0, 50)}» (${it.lastError})`
         errKind = 'drop'
       } else {
-        // Al final de la cola, para que no frene a las demás.
         feed.pendingItems = [...feed.pendingItems.filter(p => p !== it), it]
       }
+      changed = true
       persist()
     }
   }
 
   if (tickError) {
+    if (feed.lastError !== tickError || feed.lastErrorKind !== errKind) changed = true
     feed.lastError = tickError
     feed.lastErrorAt = Date.now()
     feed.lastErrorKind = errKind
   } else if (feed.lastError) {
-    // read: se limpia cuando el feed vuelve a responder; send: cuando la cola se vacía o algo se envía
-    // bien; drop (noticia descartada): se queda hasta que se envíe algo bien, para que alguien lo vea.
     const k = feed.lastErrorKind || 'send'
     const clear = k === 'read' ? !!items : k === 'drop' ? sentCount > 0 : (!feed.pendingItems.length || sentCount > 0)
-    if (clear) { feed.lastError = ''; feed.lastErrorAt = 0; feed.lastErrorKind = '' }
+    if (clear) {
+      feed.lastError = ''; feed.lastErrorAt = 0; feed.lastErrorKind = ''
+      changed = true
+    }
   }
   if (sentCount || feed.pendingItems.length) {
     console.log(`[RSS] ${feed.label}: ${sentCount} enviada(s), ${feed.pendingItems.length} en cola`)
   }
-  return down ? 'down' : 'ok'
+  return {
+    status: down ? 'down' : 'ok',
+    changed,
+    sent: sentCount,
+    pending: feed.pendingItems.length,
+    error: tickError,
+  }
 }
 
-async function checkAllFeeds() {
-  if (G.running) return 'busy'
+async function checkAllFeeds({ chatId = null } = {}) {
+  if (G.running) return { status: 'busy', checked: 0, sent: 0, pending: 0, errors: 0, sampleError: '' }
   G.running = true
   let dirty = false
+  let checked = 0
+  let sent = 0
+  let pending = 0
+  let errors = 0
+  let sampleError = ''
 
   try {
     const conn = global.sock
-    const db   = getDB()
-    if (!conn || !db || !isSockOpen(conn)) return 'offline'
+    const db = getDB()
+    if (!conn || !db || !isSockOpen(conn)) {
+      return { status: 'offline', checked: 0, sent: 0, pending: 0, errors: 0, sampleError: '' }
+    }
 
-    const urlMap = {}
-    for (const [chatId, feeds] of Object.entries(db)) {
+    const entries = chatId ? [[chatId, readFeedsOf(chatId)]] : Object.entries(db)
+    const urlMap = new Map()
+    for (const [cid, feeds] of entries) {
       if (!Array.isArray(feeds) || !feeds.length) continue
       for (const feed of feeds) {
         if (!feed?.url || feed.paused) continue
-        if (!urlMap[feed.url]) urlMap[feed.url] = []
-        urlMap[feed.url].push({ chatId, feed })
+        if (!urlMap.has(feed.url)) urlMap.set(feed.url, [])
+        urlMap.get(feed.url).push({ chatId: cid, feed })
       }
     }
 
-    outer: for (const [url, subscribers] of Object.entries(urlMap)) {
+    outer: for (const [url, subscribers] of urlMap.entries()) {
       let items = null
       let fetchError = ''
       try {
@@ -789,26 +1136,33 @@ async function checkAllFeeds() {
       } catch (e) {
         items = null
         fetchError = `Lectura: ${errText(e)}`
-        if (e.code !== 'ECONNRESET') console.error(`[RSS Error] ${safeUrl(url)}:`, e.message)
+        if (e.code !== 'ECONNRESET') console.error(`[RSS Error] ${safeUrl(url)}:`, errText(e))
       }
 
-      for (const { chatId, feed } of subscribers) {
-        if (!db[chatId]?.includes(feed)) continue
-        const r = await deliverFeed(conn, chatId, feed, items, fetchError)
-        dirty = true
-        if (r === 'down') break outer
+      for (const { chatId: cid, feed } of subscribers) {
+        if (!db[cid]?.includes(feed)) continue
+        const res = await deliverFeed(conn, cid, feed, items, fetchError)
+        checked++
+        sent += res.sent
+        pending += res.pending
+        if (res.error) {
+          errors++
+          if (!sampleError) sampleError = `${feed.label}: ${res.error}`
+        }
+        if (res.changed) dirty = true
+        if (res.status === 'down') break outer
       }
     }
   } finally {
     G.running = false
-    if (dirty) persist()
+    const metaDue = checked > 0 && Date.now() - (G.lastMetaFlushAt || 0) >= META_FLUSH_MS
+    if (dirty || metaDue) persist()
   }
-  return 'ok'
+  return { status: 'ok', checked, sent, pending, errors, sampleError }
 }
 
 function startPoller() {
-  // Si ya había un poller (recarga en caliente del archivo), esta instancia lo releva para que
-  // corra el código nuevo y no queden dos sondeos con estados distintos.
+  if (G.latestModuleId !== MODULE_ID) return
   const reloaded = G.started
   if (G.timer) clearInterval(G.timer)
   if (G.initTimer) clearTimeout(G.initTimer)
@@ -818,16 +1172,18 @@ function startPoller() {
   const db = loadRssDb()
   console.log(`[RSS] Datos en ${RSS_DIR}: ${Object.keys(db).length} chat(s), ${countFeeds(db)} feed(s)`)
 
-  G.initTimer = setTimeout(
-    () => checkAllFeeds().catch(e => console.error('[RSS Poller init]', e.message)),
-    30_000
-  )
+  G.initTimer = setTimeout(() => {
+    if (G.owner !== MODULE_ID) return
+    checkAllFeeds().catch(e => console.error('[RSS Poller init]', errText(e)))
+  }, 30_000)
 
-  G.timer = setInterval(
-    () => checkAllFeeds().catch(e => console.error('[RSS Poller tick]', e.message)),
-    POLL_INTERVAL_MS
-  )
+  G.timer = setInterval(() => {
+    if (G.owner !== MODULE_ID) return
+    checkAllFeeds().catch(e => console.error('[RSS Poller tick]', errText(e)))
+  }, POLL_INTERVAL_MS)
 }
+
+// ── Comandos ─────────────────────────────────────────────────────────────────
 
 const ALIASES = {
   add: 'add', agregar: 'add', a: 'add', '+': 'add',
@@ -852,7 +1208,8 @@ function menu(prefix) {
     `*${prefix}rss del <n>* → borrar feed`,
     `*${prefix}rss pause <n>* → pausar`,
     `*${prefix}rss resume <n>* → reanudar`,
-    `*${prefix}rss check* → buscar novedades ahora`,
+    `*${prefix}rss check* → buscar novedades en este chat`,
+    `*${prefix}rss check all* → revisar todos los chats (owner)`,
     `*${prefix}rss test [n]* → enviar último item aquí`,
     `*${prefix}rss all* → enviar último a todos (owner)`,
     ``,
@@ -866,35 +1223,48 @@ function pickFeed(feeds, arg) {
   return { idx: n, feed: feeds[n] }
 }
 
-const _addLocks = new Map()
 function normalizeFeedUrl(u) {
-  try { const x = new URL(u); x.hash = ''; return x.href.replace(/\/+$/, '').toLowerCase() } catch { return String(u).toLowerCase() }
+  try {
+    const x = new URL(u)
+    x.hash = ''
+    return x.href.replace(/\/+$/, '').toLowerCase()
+  } catch { return String(u).toLowerCase() }
 }
-async function doAdd(m, feeds, canManage, usedPrefix, url) {
-  while (_addLocks.get(m.chat)) await _addLocks.get(m.chat)
+
+async function doAdd(m, canManage, usedPrefix, url) {
+  while (addLocks.get(m.chat)) await addLocks.get(m.chat)
   let release
-  _addLocks.set(m.chat, new Promise(r => { release = r }))
-  try { return await doAddLocked(m, feeds, canManage, usedPrefix, url) }
-  finally { _addLocks.delete(m.chat); release() }
+  addLocks.set(m.chat, new Promise(r => { release = r }))
+  try { return await doAddLocked(m, canManage, usedPrefix, url) }
+  finally { addLocks.delete(m.chat); release() }
 }
-async function doAddLocked(m, feeds, canManage, usedPrefix, url) {
+
+async function doAddLocked(m, canManage, usedPrefix, url) {
   if (!canManage) return m.reply('⛔ Solo administradores.')
   if (!isHttpUrl(url)) return m.reply(`Ejemplo: *${usedPrefix}rss <url>*`)
-  if (feeds.some(f => normalizeFeedUrl(f.url) === normalizeFeedUrl(url))) return m.reply('⚠️ Ya está en la lista.')
-  if (feeds.length >= MAX_FEEDS_PER_CHAT) return m.reply(`⚠️ Límite alcanzado (${MAX_FEEDS_PER_CHAT}).`)
+  try {
+    await assertSafeExternalUrl(url)
+  } catch (e) {
+    return m.reply(`⛔ URL no permitida: ${errText(e)}`)
+  }
+  const currentFeeds = readFeedsOf(m.chat)
+  if (currentFeeds.some(f => normalizeFeedUrl(f.url) === normalizeFeedUrl(url))) return m.reply('⚠️ Ya está en la lista.')
+  if (currentFeeds.length >= MAX_FEEDS_PER_CHAT) return m.reply(`⚠️ Límite alcanzado (${MAX_FEEDS_PER_CHAT}).`)
   await m.reply('⏳ Verificando...')
   try {
     const { items, channelTitle } = await fetchFeed(url)
     if (!items.length) return m.reply('❌ No se encontraron noticias en ese feed.')
     const label = channelTitle || new URL(url).hostname
+    const feeds = ensureFeedsOf(m.chat)
     feeds.push({ url, label, seenGuids: items.map(i => i.guid).slice(0, MAX_SEEN_GUIDS), pendingItems: [], paused: false })
     if (!persist()) {
       feeds.pop()
+      cleanupEmptyChat(m.chat)
       return m.reply('❌ No pude guardar el feed en disco, así que no se agregó. Revisa los logs del bot.')
     }
     return m.reply(`✅ Agregado: *${capitalize(label)}*\n📌 ${items.length} items. Notificará solo los nuevos.`)
   } catch (e) {
-    return m.reply(`❌ No se pudo conectar: ${e.message}`)
+    return m.reply(`❌ No se pudo conectar: ${errText(e)}`)
   }
 }
 
@@ -902,22 +1272,27 @@ async function showLatest(m, conn, chatId, feeds, arg) {
   if (!feeds.length) return m.reply('❌ No hay feeds. Agrega uno con *.rss <url>*')
   const p = pickFeed(feeds, arg)
   if (!p) return m.reply('❌ Número inválido. Mira *.rss list*')
+  if (!isSockOpen(conn)) return m.reply('⚠️ WhatsApp no está conectado ahora mismo.')
   await m.reply(`⏳ Enviando últimas ${VER_LIMIT} de *${p.feed.label}*...`)
   let items
   try {
     ;({ items } = await fetchFeed(p.feed.url))
   } catch (e) {
-    return m.reply(`❌ Error al conectar: ${e.message}`)
+    return m.reply(`❌ Error al conectar: ${errText(e)}`)
   }
   if (!items.length) return m.reply('❌ El feed no tiene items.')
   const top = items.slice(0, VER_LIMIT)
   for (let k = 0; k < top.length; k++) {
+    if (!isSockOpen(conn)) return m.reply('⚠️ Conexión interrumpida; envío detenido.')
     try {
-      await sendItem(conn, chatId, p.feed, top[k], k + 1, top.length)
-      await new Promise(r => setTimeout(r, SEND_DELAY_MS))
+      await withTimeout(
+        signal => sendItem(conn, chatId, p.feed, top[k], k + 1, top.length, signal),
+        SEND_TIMEOUT_MS
+      )
+      await sleep(SEND_DELAY_MS)
     } catch (e) {
-      console.error(`[rss ver send] ${chatId}:`, e.message)
-      await conn.sendMessage(chatId, { text: `⚠️ Error al enviar item ${k + 1}: ${e.message}` }).catch(() => {})
+      console.error(`[rss ver send] ${chatId}:`, errText(e))
+      await conn.sendMessage(chatId, { text: `⚠️ Error al enviar item ${k + 1}: ${errText(e)}` }).catch(() => {})
     }
   }
   return m.reply('✅ Listo.')
@@ -925,29 +1300,37 @@ async function showLatest(m, conn, chatId, feeds, arg) {
 
 async function testHere(m, conn, chatId, feeds, arg) {
   if (!feeds.length) return m.reply('❌ No hay feeds.')
+  if (!isSockOpen(conn)) return m.reply('⚠️ WhatsApp no está conectado ahora mismo.')
   if (arg) {
     const p = pickFeed(feeds, arg)
     if (!p) return m.reply('❌ Número inválido.')
     try {
       const { items } = await fetchFeed(p.feed.url)
       if (!items.length) return m.reply('❌ Sin items.')
-      await sendItem(conn, chatId, p.feed, items[0], 1, 1)
+      await withTimeout(
+        signal => sendItem(conn, chatId, p.feed, items[0], 1, 1, signal),
+        SEND_TIMEOUT_MS
+      )
       return m.reply('✅ Enviado.')
     } catch (e) {
-      return m.reply(`❌ ${e.message}`)
+      return m.reply(`❌ ${errText(e)}`)
     }
   }
   const active = feeds.filter(f => !f.paused)
   if (!active.length) return m.reply('❌ Todos los feeds están pausados.')
   await m.reply(`📡 Enviando último item de *${active.length}* feed(s)...`)
   for (const feed of active) {
+    if (!isSockOpen(conn)) return m.reply('⚠️ Conexión interrumpida; envío detenido.')
     try {
       const { items } = await fetchFeed(feed.url)
       if (!items.length) continue
-      await sendItem(conn, chatId, feed, items[0], 1, 1)
-      await new Promise(r => setTimeout(r, SEND_DELAY_MS))
+      await withTimeout(
+        signal => sendItem(conn, chatId, feed, items[0], 1, 1, signal),
+        SEND_TIMEOUT_MS
+      )
+      await sleep(SEND_DELAY_MS)
     } catch (e) {
-      await conn.sendMessage(chatId, { text: `⚠️ Error en *${feed.label}*: ${e.message}` })
+      await conn.sendMessage(chatId, { text: `⚠️ Error en *${feed.label}*: ${errText(e)}` }).catch(() => {})
     }
   }
   return m.reply('✅ Listo.')
@@ -955,36 +1338,51 @@ async function testHere(m, conn, chatId, feeds, arg) {
 
 async function testAll(conn, isOwner) {
   if (!isOwner) return { ok: false, msg: '⛔ Solo el dueño puede usar esto.' }
+  if (!isSockOpen(conn)) return { ok: false, msg: '⚠️ WhatsApp no está conectado ahora mismo.' }
   const db = getDB()
   if (!db) return { ok: false, msg: '❌ Sin datos RSS.' }
-  const urlMap = {}
+  const urlMap = new Map()
   for (const [cid, cfeeds] of Object.entries(db)) {
     if (!Array.isArray(cfeeds)) continue
     for (const feed of cfeeds) {
       if (!feed?.url || feed.paused) continue
-      if (!urlMap[feed.url]) urlMap[feed.url] = []
-      urlMap[feed.url].push({ chatId: cid, feed })
+      if (!urlMap.has(feed.url)) urlMap.set(feed.url, [])
+      urlMap.get(feed.url).push({ chatId: cid, feed })
     }
   }
-  for (const [url, subscribers] of Object.entries(urlMap)) {
+  let sent = 0
+  let failed = 0
+  for (const [url, subscribers] of urlMap.entries()) {
     let items
     try {
       ;({ items } = await fetchFeed(url))
       if (!items.length) continue
-    } catch { continue }
+    } catch (e) {
+      failed += subscribers.length
+      console.error(`[rss all] ${safeUrl(url)}:`, errText(e))
+      continue
+    }
     for (const { chatId, feed } of subscribers) {
+      if (!isSockOpen(conn)) return { ok: false, msg: `⚠️ Conexión perdida (${sent} enviado(s), ${failed} fallo(s)).` }
       try {
-        await sendItem(conn, chatId, feed, items[0], 1, 1)
-        await new Promise(r => setTimeout(r, SEND_DELAY_MS))
-      } catch (e) { console.error(`[rss all] ${chatId}:`, e.message) }
+        await withTimeout(
+          signal => sendItem(conn, chatId, feed, items[0], 1, 1, signal),
+          SEND_TIMEOUT_MS
+        )
+        sent++
+        await sleep(SEND_DELAY_MS)
+      } catch (e) {
+        failed++
+        console.error(`[rss all] ${chatId}:`, errText(e))
+      }
     }
   }
-  return { ok: true, msg: '✅ Enviado a todos los grupos suscritos.' }
+  return { ok: true, msg: `✅ Enviados: *${sent}*${failed ? ` · Fallos: *${failed}*` : ''}.` }
 }
 
 let handler = async ({ msg: m, sock: conn, text, usedPrefix, isOwner }) => {
-  const chatId    = m.chat
-  const feeds     = feedsOf(chatId)
+  const chatId = m.chat
+  const feeds = readFeedsOf(chatId)
   const canManage = await canManageGroup(conn, m, isOwner)
 
   const raw = (text || '').trim()
@@ -992,14 +1390,14 @@ let handler = async ({ msg: m, sock: conn, text, usedPrefix, isOwner }) => {
 
   const parts = raw.split(/\s+/)
   const first = parts[0]
-  const rest  = parts.slice(1)
+  const rest = parts.slice(1)
 
-  if (isHttpUrl(first)) return doAdd(m, feeds, canManage, usedPrefix, first)
+  if (isHttpUrl(first)) return doAdd(m, canManage, usedPrefix, first)
 
   const sub = ALIASES[first.toLowerCase()]
   if (!sub) return m.reply(`❌ No entendí *${first}*.\n\n${menu(usedPrefix)}`)
 
-  if (sub === 'add') return doAdd(m, feeds, canManage, usedPrefix, rest[0])
+  if (sub === 'add') return doAdd(m, canManage, usedPrefix, rest[0])
 
   if (sub === 'list') {
     if (!feeds.length) return m.reply(`❌ No hay feeds.\nAgrega uno con *${usedPrefix}rss <url>*`)
@@ -1022,9 +1420,11 @@ let handler = async ({ msg: m, sock: conn, text, usedPrefix, isOwner }) => {
     if (!canManage) return m.reply('⛔ Solo administradores.')
     const p = pickFeed(feeds, rest[0])
     if (!p) return m.reply('❌ Número inválido. Mira *.rss list*')
-    feeds.splice(p.idx, 1)
+    const dbFeeds = ensureFeedsOf(chatId)
+    dbFeeds.splice(p.idx, 1)
+    cleanupEmptyChat(chatId)
     if (!persist()) {
-      feeds.splice(p.idx, 0, p.feed)
+      ensureFeedsOf(chatId).splice(p.idx, 0, p.feed)
       return m.reply('❌ No pude guardar el cambio en disco; el feed sigue en la lista. Revisa los logs del bot.')
     }
     return m.reply(`🗑️ Eliminado: *${p.feed.label}*`)
@@ -1044,12 +1444,26 @@ let handler = async ({ msg: m, sock: conn, text, usedPrefix, isOwner }) => {
   }
 
   if (sub === 'check') {
-    if (!canManage) return m.reply('⛔ Solo administradores.')
-    await m.reply('🔄 Buscando novedades...')
-    const r = await checkAllFeeds()
-    if (r === 'busy') return m.reply('⏳ Ya hay una revisión en curso; mira *.rss list* en un momento.')
-    if (r === 'offline') return m.reply('⚠️ WhatsApp no está conectado ahora mismo; se reintentará solo.')
-    return m.reply('✅ Listo. Solo se enviaron items nuevos.')
+    const scope = (rest[0] || '').toLowerCase()
+    const checkGlobal = scope === 'all' || scope === 'global' || scope === 'todos'
+    if (checkGlobal && !isOwner) return m.reply('⛔ Solo el dueño puede revisar todos los chats.')
+    if (!checkGlobal && !canManage) return m.reply('⛔ Solo administradores.')
+    if (!checkGlobal && !feeds.length) return m.reply(`❌ No hay feeds.\nAgrega uno con *${usedPrefix}rss <url>*`)
+    await m.reply(checkGlobal ? '🔄 Buscando novedades en todos los chats...' : '🔄 Buscando novedades en este chat...')
+    const r = await checkAllFeeds({ chatId: checkGlobal ? null : chatId })
+    if (r.status === 'busy') return m.reply('⏳ Ya hay una revisión en curso; mira *.rss list* en un momento.')
+    if (r.status === 'offline') return m.reply('⚠️ WhatsApp no está conectado ahora mismo; se reintentará solo.')
+    const lines = [
+      r.errors ? `⚠️ *Revisión completada con errores*` : `✅ *Revisión completada*`,
+      `• Revisados: *${r.checked}*`,
+      `• Enviados: *${r.sent}*`,
+      `• En cola: *${r.pending}*`,
+    ]
+    if (r.errors) {
+      lines.push(`• Errores: *${r.errors}*`)
+      if (r.sampleError) lines.push(`> ${r.sampleError}`)
+    }
+    return m.reply(lines.join('\n'))
   }
 
   if (sub === 'test') {
@@ -1066,7 +1480,11 @@ let handler = async ({ msg: m, sock: conn, text, usedPrefix, isOwner }) => {
 }
 
 // RemBot-MD carga los comandos antes de crear el socket; arrancamos el sondeo de forma diferida.
-setTimeout(() => startPoller(), 10_000).unref?.()
+G.bootTimer = setTimeout(() => {
+  G.bootTimer = null
+  startPoller()
+}, 10_000)
+G.bootTimer.unref?.()
 
 handler.command = 'rss'
 handler.category = 'tools'

@@ -230,7 +230,26 @@ async function sendItem(conn, chatId, it) {
   try {
     const pdf = await chapterPdf(it)
     const fileName = `${it.title} - Capítulo ${it.chapterText}.pdf`.replace(/[\\/:*?"<>|]/g, '')
-    await conn.sendMessage(chatId, { document: pdf, mimetype: 'application/pdf', fileName, caption: `> 📄 ${fileName}` })
+    // Miniatura de portada en el documento, como la vista previa de WhatsApp.
+    let jpegThumbnail
+    if (it.cover) {
+      try {
+        const impit = await getImpit()
+        let buf = null
+        try { const r = await impit.fetch(it.cover); if (r.ok) buf = Buffer.from(await r.arrayBuffer()) } catch {}
+        if (!buf) { const r = await fetch(it.cover); if (r.ok) buf = Buffer.from(await r.arrayBuffer()) }
+        if (buf) {
+          const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'manga-thumb-'))
+          try {
+            const src = path.join(dir, 'cover.img'), dst = path.join(dir, 'cover.jpg')
+            fs.writeFileSync(src, buf)
+            await execFileP('ffmpeg', ['-y', '-v', 'error', '-i', src, '-vf', 'scale=300:-1', '-q:v', '5', dst])
+            jpegThumbnail = fs.readFileSync(dst)
+          } finally { fs.rmSync(dir, { recursive: true, force: true }) }
+        }
+      } catch {}
+    }
+    await conn.sendMessage(chatId, { document: pdf, mimetype: 'application/pdf', fileName, jpegThumbnail, caption: `> 📄 ${fileName}` })
   } catch (e) {
     console.error('[Manga PDF]', e.message)
   }
